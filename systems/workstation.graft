@@ -1,0 +1,19 @@
+-- GraftOS Workstation Profile
+-- Demonstrates composing OS configurations via local module import + `&` deep merge
+-- (replaces NixOS's `imports = [...]` / `lib.mkMerge` / `lib.mkForce` with one typed operator!)
+
+import minimal from "./minimal-debian.graft"
+import alpine  from registry.alpine { release = "3.21", arch = "x86_64" }
+
+let default = minimal.default & {
+  hostname = "graft-workstation",
+
+  apps = [
+    isolate alpine.curl,
+  ],
+
+  files = {
+    "/etc/motd" = "Welcome to GraftOS Workstation (inherited from minimal-debian.graft)!\n",
+    "/etc/graft/profile" = "workstation\n",
+  },
+}

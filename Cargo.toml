@@ -1,0 +1,6 @@
+[workspace]
+members = [
+    "crates/graft-os",
+    "crates/graft-init",
+]
+resolver = "2"

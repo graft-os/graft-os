@@ -1,0 +1,8 @@
+/target
+.graft-os/
+*.img
+*.iso
+*.cpio.gz
+graft-os.lock
+*.swp
+.DS_Store
