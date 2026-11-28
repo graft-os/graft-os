@@ -1,5 +1,6 @@
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -15,6 +16,17 @@ const S_IFLNK: u32 = 0o120000;
 /// Linux initramfs (`SVR4 newc cpio` compressed with `gzip`), with `uid=0, gid=0, mtime=0`.
 /// Requires zero root privileges and zero external `cpio`/`fakeroot` binaries.
 pub fn pack_dir_to_initramfs_gz(root: &Path, out_path: &Path) -> Result<usize, String> {
+    pack_dir_to_initramfs_gz_with_modes(root, out_path, &BTreeMap::new())
+}
+
+/// Same as `pack_dir_to_initramfs_gz`, additionally applying recorded special permission bits
+/// (`0o7777`: setuid/setgid/sticky) from `special_modes` so SUID binaries remain functional even
+/// when built completely rootless.
+pub fn pack_dir_to_initramfs_gz_with_modes(
+    root: &Path,
+    out_path: &Path,
+    special_modes: &BTreeMap<String, u32>,
+) -> Result<usize, String> {
     let mut entries = Vec::new();
     collect_sorted(root, root, &mut entries)?;
 
@@ -30,9 +42,11 @@ pub fn pack_dir_to_initramfs_gz(root: &Path, out_path: &Path) -> Result<usize, S
         let meta = fs::symlink_metadata(&full)
             .map_err(|e| format!("lstat {}: {}", full.display(), e))?;
         let ft = meta.file_type();
+        let override_mode = special_modes.get(&rel).copied();
 
         if ft.is_dir() {
-            let mode = S_IFDIR | (meta.permissions().mode() & 0o777);
+            let perm = override_mode.unwrap_or_else(|| meta.permissions().mode() & 0o7777);
+            let mode = S_IFDIR | perm;
             write_newc_entry(&mut gz, ino, mode, 2, &rel, &[])?;
         } else if ft.is_symlink() {
             let target = fs::read_link(&full)
@@ -43,7 +57,8 @@ pub fn pack_dir_to_initramfs_gz(root: &Path, out_path: &Path) -> Result<usize, S
         } else if ft.is_file() {
             let payload = fs::read(&full)
                 .map_err(|e| format!("read {}: {}", full.display(), e))?;
-            let mode = S_IFREG | (meta.permissions().mode() & 0o777);
+            let perm = override_mode.unwrap_or_else(|| meta.permissions().mode() & 0o7777);
+            let mode = S_IFREG | perm;
             write_newc_entry(&mut gz, ino, mode, 1, &rel, &payload)?;
         } else {
             continue;

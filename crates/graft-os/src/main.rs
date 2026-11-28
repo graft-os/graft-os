@@ -1,10 +1,13 @@
 mod cpio;
+mod deploy;
 mod generations;
 mod image;
 mod iso;
 mod services;
+mod systemd;
 
 use clap::{Parser, Subcommand};
+use deploy::DeployOptions;
 use generations::{render_diff, GenerationStore};
 use graft::lang;
 use graft::lang::eval::{SystemSpec, Value};
@@ -92,6 +95,33 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Deploy a built OS generation onto a real disk / Btrfs subvolume and register a systemd-boot entry
+    Deploy {
+        /// Generation ID to deploy (defaults to current)
+        #[arg(long)]
+        gen: Option<u64>,
+        /// Target root mountpoint (e.g. /mnt/graft-root)
+        #[arg(long)]
+        root: PathBuf,
+        /// EFI System Partition mountpoint (e.g. /boot)
+        #[arg(long, default_value = "/boot")]
+        esp: PathBuf,
+        /// Optional Btrfs subvolume name (e.g. @graft-gen-1)
+        #[arg(long)]
+        subvol: Option<String>,
+        /// Print the systemd-boot entry and plan without modifying disk or /boot
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Garbage-collect old GraftOS generations while keeping the active + latest N generations
+    Gc {
+        /// Number of recent generations to retain
+        #[arg(long, default_value = "3")]
+        keep: usize,
+        /// Preview which generations would be deleted without removing anything
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -136,6 +166,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 &cas,
                 &gen_store,
                 &BuildSystemOptions {
+                    base_dir: file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf(),
                     init_bin,
                     refresh,
                     skip_kernel,
@@ -159,6 +190,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 &cas,
                 &gen_store,
                 &BuildSystemOptions {
+                    base_dir: file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf(),
                     init_bin,
                     refresh,
                     skip_kernel,
@@ -309,6 +341,53 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 Err(e) => Err(format!("failed launching qemu-system-x86_64: {}", e)),
             }
         }
+        Commands::Deploy {
+            gen,
+            root,
+            esp,
+            subvol,
+            dry_run,
+        } => {
+            let gen_store = GenerationStore::open(GenerationStore::default_root())?;
+            let target_id = gen
+                .or_else(|| gen_store.current_id())
+                .ok_or("no current generation; run `graft-os switch` first")?;
+            let res = deploy::deploy_generation(
+                &gen_store,
+                &DeployOptions {
+                    gen_id: target_id,
+                    target_root: root,
+                    esp_dir: esp,
+                    subvol,
+                    dry_run,
+                },
+            )?;
+            println!(
+                "{} GraftOS Generation #{} -> {}",
+                if res.dry_run { "[DRY-RUN] DEPLOY" } else { "DEPLOYED" },
+                res.gen_id,
+                res.target_root.display()
+            );
+            println!("  Boot entry  : {}", res.loader_entry_path.display());
+            println!("  SUID modes  : {} restored", res.restored_special_modes);
+            println!("--- systemd-boot entry ---\n{}", res.loader_entry_content);
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Gc { keep, dry_run } => {
+            let gen_store = GenerationStore::open(GenerationStore::default_root())?;
+            let removed = gen_store.gc(keep, dry_run)?;
+            if removed.is_empty() {
+                println!("No old GraftOS generations to remove (keep={}).", keep);
+            } else {
+                println!(
+                    "{} removed {} generation(s): {:?}",
+                    if dry_run { "[DRY-RUN]" } else { "GC" },
+                    removed.len(),
+                    removed
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
@@ -355,7 +434,15 @@ fn print_built_summary(built: &image::BuiltGeneration, switched: bool) {
         m.hostname
     );
     println!("  Directory  : {}", built.gen_dir.display());
+    println!(
+        "  Init Mode  : {} ({})",
+        m.init_mode,
+        if m.disk_rootfs { "disk rootfs + stage1 switch_root initrd" } else { "RAM initramfs" }
+    );
     println!("  Rootstock  : {} ({} packages)", m.rootstock_domain, m.base_packages.len());
+    if let Some(ref rf) = built.rootfs_path {
+        println!("  Disk RootFS: {}", rf.display());
+    }
     if let Some(ref kv) = m.kernel_version {
         println!(
             "  Kernel     : {} ({}) -> {}",
@@ -369,12 +456,21 @@ fn print_built_summary(built: &image::BuiltGeneration, switched: bool) {
         );
     }
     println!(
-        "  Initramfs  : {} ({:.2} MB, {} entries, sha256:{})",
+        "  Initrd     : {} ({:.2} MB, {} entries, sha256:{})",
         built.initramfs_path.display(),
         m.initramfs_bytes as f64 / (1024.0 * 1024.0),
         m.initramfs_entries,
         &m.initramfs_sha256[..16]
     );
+    if !m.builds.is_empty() {
+        println!("  Builds     : {:?}", m.builds);
+    }
+    if !m.users.is_empty() {
+        println!("  Users      : {:?}", m.users);
+    }
+    if !m.enable_units.is_empty() {
+        println!("  Systemd    : {:?}", m.enable_units);
+    }
     if !m.isolated_apps.is_empty() {
         for app in &m.isolated_apps {
             println!(

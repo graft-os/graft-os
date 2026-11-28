@@ -10,6 +10,12 @@ pub struct GenerationManifest {
     pub id: u64,
     pub created_unix: u64,
     pub hostname: String,
+    #[serde(default = "default_init_mode")]
+    pub init_mode: String,
+    #[serde(default)]
+    pub disk_rootfs: bool,
+    #[serde(default)]
+    pub timezone: Option<String>,
     pub rootstock_domain: String,
     pub kernel_package: Option<String>,
     pub kernel_version: Option<String>,
@@ -20,8 +26,26 @@ pub struct GenerationManifest {
     pub base_packages: BTreeMap<String, String>,
     pub isolated_apps: Vec<IsolatedAppRecord>,
     #[serde(default)]
+    pub builds: Vec<String>,
+    #[serde(default)]
+    pub users: Vec<String>,
+    #[serde(default)]
     pub services: Vec<String>,
+    #[serde(default)]
+    pub enable_units: Vec<String>,
+    #[serde(default)]
+    pub kernel_params: Vec<String>,
+    #[serde(default)]
+    pub root_device: Option<String>,
+    #[serde(default)]
+    pub root_fs_type: Option<String>,
+    #[serde(default)]
+    pub special_modes: BTreeMap<String, u32>,
     pub declarative_files: Vec<String>,
+}
+
+fn default_init_mode() -> String {
+    "posix".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,6 +166,25 @@ impl GenerationStore {
         };
         self.switch_to(chosen)?;
         Ok(chosen)
+    }
+
+    /// Removes old generations while always preserving the active generation and the latest `keep` generations.
+    pub fn gc(&self, keep: usize, dry_run: bool) -> Result<Vec<u64>, String> {
+        let gens = self.list()?;
+        let cur = self.current_id();
+        let keep_count = keep.max(1);
+        let cutoff = gens.len().saturating_sub(keep_count);
+        let mut removed = Vec::new();
+        for m in &gens[..cutoff] {
+            if cur == Some(m.id) {
+                continue;
+            }
+            removed.push(m.id);
+            if !dry_run {
+                let _ = fs::remove_dir_all(self.gen_dir(m.id));
+            }
+        }
+        Ok(removed)
     }
 }
 

@@ -3,6 +3,8 @@ use crate::generations::{
     now_unix, save_manifest, GenerationManifest, GenerationStore, IsolatedAppRecord,
 };
 use crate::services;
+use crate::systemd;
+use graft::builder;
 use graft::lang::eval::{EnvSpec, PkgRef, SystemSpec};
 use graft::registry::{self, solver, PackageMeta, RegistryIndex};
 use graft::store::lockfile::{LockedEnv, LockedPackage, Lockfile};
@@ -13,6 +15,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub struct BuildSystemOptions {
+    pub base_dir: PathBuf,
     pub init_bin: Option<PathBuf>,
     pub refresh: bool,
     pub skip_kernel: bool,
@@ -23,15 +26,17 @@ pub struct BuiltGeneration {
     pub gen_dir: PathBuf,
     pub vmlinuz_path: Option<PathBuf>,
     pub initramfs_path: PathBuf,
+    pub rootfs_path: Option<PathBuf>,
 }
 
 /// Builds a complete, bootable GraftOS generation from a declarative `SystemSpec`:
-/// 1. Siphons kernel `.deb`/`.apk` (resolving metapackages like `linux-image-cloud-amd64` -> `vmlinuz`)
-/// 2. Siphons Rootstock userland (`Debian 13 Trixie` or Alpine/Arch) into CAS
-/// 3. Embeds cross-distro `isolate(...)` apps under `/graft/apps/<hash>` + zero-patch `/usr/local/bin/<bin>` shims
-/// 4. Writes declarative `/etc/hostname`, `/etc/os-release`, `/etc/motd`, `/etc/graft/*`, custom `files`
-/// 5. Injects PID 1 (`/init` — static Rust `graft-init` if provided, or POSIX busybox init bootstrapper)
-/// 6. Packs a reproducible pure-Rust `initramfs.cpio.gz` and commits the immutable generation!
+/// 1. Siphons Rootstock userland (`Debian 13 Trixie` or Alpine/Arch) + optional firmware into CAS
+/// 2. Siphons kernel `vmlinuz` AND `/usr/lib/modules/<kver>` into the rootfs
+/// 3. Embeds cross-distro `isolate(...)` apps (CLI + GUI `.desktop`/icons) + custom `builds` (e.g. `shady`, `shady-mcp`)
+/// 4. Compiles declarative services, systemd units, users, fstab, timezone, locales, and `graft-activate`
+/// 5. Produces either:
+///    - **Disk RootFS mode** (`init = "systemd"` or `filesystems` declared): full `rootfs/` + Stage-1 `switch_root` `initrd.img`
+///    - **RAM Initramfs mode** (minimal/live): reproducible pure-Rust `initramfs.cpio.gz`
 pub fn build_system_generation(
     spec: &SystemSpec,
     cas: &Store,
@@ -47,14 +52,18 @@ pub fn build_system_generation(
     fs::create_dir_all(&stage_rootfs).map_err(|e| format!("mkdir stage rootfs: {}", e))?;
 
     let mut lockfile = Lockfile::new();
+    let mut special_modes: BTreeMap<String, u32> = BTreeMap::new();
 
-    // 1. Siphon Rootstock base environment
+    // 1. Siphon Rootstock base environment (+ optional firmware)
     eprintln!(
-        "==> [1/5] Resolving Rootstock base ({})...",
+        "==> [1/6] Resolving Rootstock base ({})...",
         spec.base.domain
     );
     let base_index = registry::load_registry_index(&spec.base.domain, &cas.root, opts.refresh)?;
     let base_locked = resolve_and_fetch_env_with_index(&spec.base, &base_index, cas)?;
+    for lp in &base_locked.packages {
+        special_modes.extend(cas.load_package_special_modes(&lp.sha256));
+    }
     lockfile
         .environments
         .insert("rootstock".to_string(), base_locked.clone());
@@ -63,19 +72,39 @@ pub fn build_system_generation(
         cas.materialize_fhs_env(&base_locked.domain, &base_locked.packages)?;
     copy_rootfs_into_staging(&base_cas_rootfs, &stage_rootfs)?;
 
-    // Ensure Debian Trixie usrmerge compatibility & essential mountpoints inside initramfs
+    if let Some(ref fw_env) = spec.firmware {
+        eprintln!(
+            "==> [1b/6] Resolving hardware firmware ({}, {} pkg(s))...",
+            fw_env.domain,
+            fw_env.packages.len()
+        );
+        let fw_index = if fw_env.domain == spec.base.domain {
+            base_index.clone()
+        } else {
+            registry::load_registry_index(&fw_env.domain, &cas.root, opts.refresh)?
+        };
+        let fw_locked = resolve_and_fetch_env_with_index(fw_env, &fw_index, cas)?;
+        for lp in &fw_locked.packages {
+            special_modes.extend(cas.load_package_special_modes(&lp.sha256));
+        }
+        let (_, fw_rootfs) = cas.materialize_fhs_env(&fw_locked.domain, &fw_locked.packages)?;
+        copy_rootfs_into_staging(&fw_rootfs, &stage_rootfs)?;
+        lockfile.environments.insert("firmware".to_string(), fw_locked);
+    }
+
     ensure_bootable_fhs_layout(&stage_rootfs)?;
 
-    // 2. Siphon Kernel package (kernel-only extraction — avoids pulling initramfs-tools!)
+    // 2. Siphon Kernel package (`vmlinuz` + `/lib/modules/<kver>`)
     let mut kernel_pkg_name = None;
     let mut kernel_ver = None;
+    let mut kernel_release_dir: Option<String> = None;
     let mut kernel_sha = None;
     let mut vmlinuz_out: Option<PathBuf> = None;
 
     if !opts.skip_kernel {
         if let Some(ref kref) = spec.kernel {
             eprintln!(
-                "==> [2/5] Resolving kernel {} ({})...",
+                "==> [2/6] Resolving kernel {} ({})...",
                 kref.name, kref.domain
             );
             let k_index = if kref.domain == spec.base.domain {
@@ -94,13 +123,18 @@ pub fn build_system_generation(
                 )
             })?;
             let dst = tmp_dir.join("vmlinuz");
-            fs::copy(&vmlinuz_src, &dst)
-                .map_err(|e| format!("copy vmlinuz: {}", e))?;
+            fs::copy(&vmlinuz_src, &dst).map_err(|e| format!("copy vmlinuz: {}", e))?;
             eprintln!(
                 "    extracted kernel: {} ({:.2} MB)",
                 vmlinuz_src.file_name().unwrap().to_string_lossy(),
                 fs::metadata(&dst).map(|m| m.len()).unwrap_or(0) as f64 / (1024.0 * 1024.0)
             );
+
+            // Copy kernel modules into rootfs (`/usr/lib/modules/<kver>`) so real hardware drivers load!
+            if let Some(krel) = copy_kernel_modules(&kdir, &stage_rootfs)? {
+                eprintln!("    installed kernel modules: /usr/lib/modules/{}", krel);
+                kernel_release_dir = Some(krel);
+            }
 
             kernel_pkg_name = Some(kmeta.name.clone());
             kernel_ver = Some(kmeta.version.clone());
@@ -120,12 +154,12 @@ pub fn build_system_generation(
             );
         }
     } else {
-        eprintln!("==> [2/5] Skipping kernel download (--skip-kernel)");
+        eprintln!("==> [2/6] Skipping kernel download (--skip-kernel)");
     }
 
-    // 3. Embed cross-distro isolated apps under `/graft/apps/<hash>` + zero-patch `/usr/local/bin/<bin>` shims!
+    // 3. Embed cross-distro isolated apps under `/graft/apps/<hash>` + GUI-aware shims + `.desktop`/icons
     eprintln!(
-        "==> [3/5] Embedding {} isolated cross-distro app(s)...",
+        "==> [3/6] Embedding {} isolated cross-distro app(s)...",
         spec.apps.len()
     );
     let mut app_records = Vec::new();
@@ -146,8 +180,8 @@ pub fn build_system_generation(
         let embedded_dir = stage_rootfs.join("graft/apps").join(&app_hash);
         copy_rootfs_into_staging(&app_rootfs, &embedded_dir)?;
 
-        let exposed_bins =
-            install_in_os_shims(&stage_rootfs, &embedded_dir, &app_hash)?;
+        let exposed_bins = install_in_os_shims(&stage_rootfs, &embedded_dir, &app_hash)?;
+        install_app_desktop_assets(&stage_rootfs, &embedded_dir, &exposed_bins)?;
         eprintln!(
             "    embedded {}:{} -> /graft/apps/{} (shims: {:?})",
             app.env.domain, primary, &app_hash[..12], exposed_bins
@@ -161,10 +195,43 @@ pub fn build_system_generation(
         });
     }
 
-    // 4. Compile declarative services, write system files & PID 1 (/init)
+    // 4. Execute & embed custom `system.builds` (e.g. `shady`, `shady-mcp`, self-hosted tools)
+    let mut built_names = Vec::new();
+    if !spec.builds.is_empty() {
+        eprintln!(
+            "==> [4/6] Building & embedding {} custom source build(s)...",
+            spec.builds.len()
+        );
+        for bspec in &spec.builds {
+            let tc = bspec
+                .toolchain
+                .as_ref()
+                .ok_or_else(|| format!("system build '{}' requires `toolchain`", bspec.name))?;
+            let tc_index = registry::load_registry_index(&tc.domain, &cas.root, opts.refresh)?;
+            let tc_locked = resolve_and_fetch_env_with_index(tc, &tc_index, cas)?;
+            let res = builder::run_build(bspec, &tc_locked, &opts.base_dir, cas, None)?;
+            install_build_output_into_rootfs(&res.output_dir, &stage_rootfs)?;
+            eprintln!(
+                "    embedded build '{}' ({}) -> /usr/local",
+                bspec.name,
+                if res.cached { "cached" } else { "fresh" }
+            );
+            built_names.push(format!("{}@{}", bspec.name, &res.output_ca_hash[..12]));
+            lockfile
+                .environments
+                .insert(format!("build-tc-{}", bspec.name), tc_locked);
+        }
+    } else {
+        eprintln!("==> [4/6] No custom source builds declared");
+    }
+
+    // 5. Compile declarative services, systemd/users/fstab/locale/timezone, files & PID 1
     eprintln!(
-        "==> [4/5] Compiling {} declarative service(s), files & PID 1 (/init)...",
-        spec.services.len()
+        "==> [5/6] Compiling {} service(s), init='{}', users={}, files={}...",
+        spec.services.len(),
+        spec.init,
+        spec.users.len(),
+        spec.files.len()
     );
     let compiled_services = services::compile_services(&spec.services)?;
     services::install_services_into_rootfs(&stage_rootfs, &compiled_services)?;
@@ -178,6 +245,13 @@ pub fn build_system_generation(
             )
         })
         .collect();
+    systemd::install_system_configuration(
+        &stage_rootfs,
+        spec,
+        &compiled_services,
+        gen_id,
+        kernel_release_dir.as_deref().or(kernel_ver.as_deref()),
+    )?;
     write_declarative_etc(
         &stage_rootfs,
         spec,
@@ -186,14 +260,29 @@ pub fn build_system_generation(
         &app_records,
         &service_names,
     )?;
-    install_init(&stage_rootfs, spec, opts.init_bin.as_deref())?;
 
-    // 5. Pack reproducible SVR4 newc initramfs.cpio.gz
-    eprintln!("==> [5/5] Packing reproducible initramfs.cpio.gz...");
+    let disk_rootfs = spec.init == "systemd" || !spec.filesystems.is_empty();
+    if !disk_rootfs {
+        install_init(&stage_rootfs, spec, opts.init_bin.as_deref())?;
+    }
+
+    // 6. Pack initramfs (full RAM rootfs OR Stage-1 switch_root boot initrd)
     let tmp_initramfs = tmp_dir.join("initramfs.cpio.gz");
-    let entry_count = cpio::pack_dir_to_initramfs_gz(&stage_rootfs, &tmp_initramfs)?;
-    let initramfs_bytes_vec = fs::read(&tmp_initramfs)
-        .map_err(|e| format!("read initramfs: {}", e))?;
+    let entry_count = if disk_rootfs {
+        eprintln!("==> [6/6] Packing Stage-1 switch_root boot initrd + committing disk rootfs...");
+        build_stage1_switch_root_initrd(
+            &stage_rootfs,
+            spec,
+            kernel_release_dir.as_deref(),
+            &tmp_initramfs,
+        )?
+    } else {
+        eprintln!("==> [6/6] Packing reproducible initramfs.cpio.gz...");
+        cpio::pack_dir_to_initramfs_gz_with_modes(&stage_rootfs, &tmp_initramfs, &special_modes)?
+    };
+
+    let initramfs_bytes_vec =
+        fs::read(&tmp_initramfs).map_err(|e| format!("read initramfs: {}", e))?;
     let initramfs_sha256 = sha256_hex(&initramfs_bytes_vec);
     let initramfs_bytes = initramfs_bytes_vec.len() as u64;
 
@@ -203,20 +292,35 @@ pub fn build_system_generation(
         base_pkgs_map.insert(p.name.clone(), p.version.clone());
     }
 
+    let root_fs_spec = spec.filesystems.get("/");
     let manifest = GenerationManifest {
         id: gen_id,
         created_unix: now_unix(),
         hostname: spec.hostname.clone(),
+        init_mode: spec.init.clone(),
+        disk_rootfs,
+        timezone: spec.timezone.clone(),
         rootstock_domain: spec.base.domain.to_string(),
         kernel_package: kernel_pkg_name,
-        kernel_version: kernel_ver,
+        kernel_version: kernel_release_dir.or(kernel_ver),
         kernel_sha256: kernel_sha,
         initramfs_sha256,
         initramfs_bytes,
         initramfs_entries: entry_count,
         base_packages: base_pkgs_map,
         isolated_apps: app_records,
+        builds: built_names,
+        users: spec.users.keys().cloned().collect(),
         services: service_names,
+        enable_units: spec.enable_units.clone(),
+        kernel_params: spec
+            .bootloader
+            .as_ref()
+            .map(|b| b.kernel_params.clone())
+            .unwrap_or_default(),
+        root_device: root_fs_spec.map(|f| f.device.clone()),
+        root_fs_type: root_fs_spec.map(|f| f.fs_type.clone()),
+        special_modes,
         declarative_files: spec.files.keys().cloned().collect(),
     };
 
@@ -224,8 +328,20 @@ pub fn build_system_generation(
         let _ = fs::remove_dir_all(&gen_dir);
     }
     fs::create_dir_all(&gen_dir).map_err(|e| format!("mkdir gen_dir: {}", e))?;
-    fs::rename(&tmp_initramfs, gen_dir.join("initramfs.cpio.gz"))
-        .map_err(|e| format!("commit initramfs: {}", e))?;
+
+    let final_initrd_path = if disk_rootfs {
+        fs::rename(&tmp_initramfs, gen_dir.join("initrd.img"))
+            .map_err(|e| format!("commit initrd.img: {}", e))?;
+        let _ = symlink("initrd.img", gen_dir.join("initramfs.cpio.gz"));
+        fs::rename(&stage_rootfs, gen_dir.join("rootfs"))
+            .map_err(|e| format!("commit disk rootfs: {}", e))?;
+        gen_dir.join("initrd.img")
+    } else {
+        fs::rename(&tmp_initramfs, gen_dir.join("initramfs.cpio.gz"))
+            .map_err(|e| format!("commit initramfs: {}", e))?;
+        gen_dir.join("initramfs.cpio.gz")
+    };
+
     if tmp_dir.join("vmlinuz").exists() {
         fs::rename(tmp_dir.join("vmlinuz"), gen_dir.join("vmlinuz"))
             .map_err(|e| format!("commit vmlinuz: {}", e))?;
@@ -238,8 +354,240 @@ pub fn build_system_generation(
         manifest,
         gen_dir: gen_dir.clone(),
         vmlinuz_path: vmlinuz_out,
-        initramfs_path: gen_dir.join("initramfs.cpio.gz"),
+        initramfs_path: final_initrd_path,
+        rootfs_path: if disk_rootfs {
+            Some(gen_dir.join("rootfs"))
+        } else {
+            None
+        },
     })
+}
+
+/// Builds a compact Stage-1 boot initrd capable of loading storage/btrfs/usb kernel modules
+/// (`nvme`, `xhci_pci`, `ahci`, `usb_storage`, `usbhid`, `sd_mod`, `btrfs`), locating the
+/// root filesystem by `UUID`, mounting Btrfs subvolumes, and running `exec switch_root`.
+fn build_stage1_switch_root_initrd(
+    full_rootfs: &Path,
+    spec: &SystemSpec,
+    kernel_release: Option<&str>,
+    out_path: &Path,
+) -> Result<usize, String> {
+    let stage = out_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("stage1-initrd");
+    if stage.exists() {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    for d in [
+        "bin",
+        "sbin",
+        "usr/bin",
+        "usr/sbin",
+        "lib",
+        "lib64",
+        "usr/lib",
+        "proc",
+        "sys",
+        "dev",
+        "run",
+        "newroot",
+        "etc",
+    ] {
+        fs::create_dir_all(stage.join(d)).map_err(|e| format!("mkdir stage1 {}: {}", d, e))?;
+    }
+
+    // Embed busybox (prefer static busybox so Stage-1 initrd has zero dynamic library risk)
+    for cand in ["bin/busybox", "usr/bin/busybox"] {
+        let src = full_rootfs.join(cand);
+        if src.exists() {
+            fs::copy(&src, stage.join("bin/busybox"))
+                .map_err(|e| format!("copy busybox into stage1: {}", e))?;
+            let _ = fs::set_permissions(stage.join("bin/busybox"), fs::Permissions::from_mode(0o755));
+            for applet in [
+                "sh", "mount", "umount", "switch_root", "modprobe", "insmod", "sleep", "blkid",
+                "findfs", "mkdir", "cat", "grep", "sed", "ls", "mdev", "echo", "poweroff", "reboot",
+            ] {
+                let _ = symlink("/bin/busybox", stage.join("bin").join(applet));
+            }
+            break;
+        }
+    }
+
+    // Copy kernel modules tree into Stage-1 initrd so `modprobe` can load `nvme`, `btrfs`, `xhci_pci`, etc.
+    if let Some(krel) = kernel_release {
+        let mod_src = full_rootfs.join("usr/lib/modules").join(krel);
+        if mod_src.exists() {
+            let mod_dst = stage.join("lib/modules").join(krel);
+            copy_rootfs_into_staging(&mod_src, &mod_dst)?;
+        }
+    }
+
+    let initrd_mods = spec.kernel_modules.initrd.join(" ");
+    let init_script = format!(
+        r#"#!/bin/sh
+export PATH="/bin:/sbin:/usr/bin:/usr/sbin"
+
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mount -t tmpfs tmpfs /run 2>/dev/null || true
+
+echo "[graft-initrd] Loading initrd kernel modules..."
+for mod in {initrd_mods} btrfs ext4 vfat; do
+  modprobe "$mod" 2>/dev/null || true
+done
+
+ROOT_DEV=""
+ROOT_FSTYPE=""
+ROOT_FLAGS=""
+INIT_BIN="/sbin/init"
+
+for arg in $(cat /proc/cmdline); do
+  case "$arg" in
+    root=*) ROOT_DEV="${{arg#root=}}" ;;
+    rootfstype=*) ROOT_FSTYPE="${{arg#rootfstype=}}" ;;
+    rootflags=*) ROOT_FLAGS="${{arg#rootflags=}}" ;;
+    init=*) INIT_BIN="${{arg#init=}}" ;;
+  esac
+done
+
+resolve_root() {{
+  case "$1" in
+    UUID=*)
+      findfs "$1" 2>/dev/null || echo "/dev/disk/by-uuid/${{1#UUID=}}"
+      ;;
+    LABEL=*)
+      findfs "$1" 2>/dev/null || echo "/dev/disk/by-label/${{1#LABEL=}}"
+      ;;
+    *)
+      echo "$1"
+      ;;
+  esac
+}}
+
+# Wait up to 15 seconds for NVMe / USB block devices to settle
+TRIES=0
+RESOLVED=""
+while [ "$TRIES" -lt 30 ]; do
+  RESOLVED="$(resolve_root "$ROOT_DEV")"
+  if [ -n "$RESOLVED" ] && [ -b "$RESOLVED" ]; then
+    break
+  fi
+  sleep 0.5
+  TRIES=$((TRIES + 1))
+done
+
+if [ -z "$RESOLVED" ] || [ ! -b "$RESOLVED" ]; then
+  echo "[graft-initrd] ERROR: root device '$ROOT_DEV' not found. Dropping to emergency shell."
+  exec /bin/sh
+fi
+
+MOUNT_ARGS=""
+[ -n "$ROOT_FSTYPE" ] && MOUNT_ARGS="$MOUNT_ARGS -t $ROOT_FSTYPE"
+[ -n "$ROOT_FLAGS" ] && MOUNT_ARGS="$MOUNT_ARGS -o $ROOT_FLAGS"
+
+echo "[graft-initrd] Mounting $RESOLVED on /newroot ($MOUNT_ARGS)..."
+if ! mount $MOUNT_ARGS "$RESOLVED" /newroot; then
+  echo "[graft-initrd] ERROR: failed mounting $RESOLVED. Dropping to emergency shell."
+  exec /bin/sh
+fi
+
+mount --move /dev /newroot/dev 2>/dev/null || true
+mount --move /proc /newroot/proc 2>/dev/null || true
+mount --move /sys /newroot/sys 2>/dev/null || true
+mount --move /run /newroot/run 2>/dev/null || true
+
+echo "[graft-initrd] Switching root -> $INIT_BIN"
+exec switch_root /newroot "$INIT_BIN"
+"#,
+        initrd_mods = initrd_mods
+    );
+
+    let init_path = stage.join("init");
+    fs::write(&init_path, init_script).map_err(|e| format!("write stage1 /init: {}", e))?;
+    let _ = fs::set_permissions(&init_path, fs::Permissions::from_mode(0o755));
+
+    let count = cpio::pack_dir_to_initramfs_gz(&stage, out_path)?;
+    let _ = fs::remove_dir_all(&stage);
+    Ok(count)
+}
+
+fn copy_kernel_modules(kdir: &Path, stage_rootfs: &Path) -> Result<Option<String>, String> {
+    for sub in ["usr/lib/modules", "lib/modules"] {
+        let src = kdir.join(sub);
+        if src.exists() {
+            let mut krel = None;
+            if let Ok(rd) = fs::read_dir(&src) {
+                for entry in rd.flatten() {
+                    if entry.path().is_dir() {
+                        krel = Some(entry.file_name().to_string_lossy().to_string());
+                        break;
+                    }
+                }
+            }
+            let dst = stage_rootfs.join("usr/lib/modules");
+            copy_rootfs_into_staging(&src, &dst)?;
+            let lib_mods = stage_rootfs.join("lib/modules");
+            if lib_mods.symlink_metadata().is_err() {
+                let _ = symlink("/usr/lib/modules", &lib_mods);
+            }
+            return Ok(krel);
+        }
+    }
+    Ok(None)
+}
+
+fn install_build_output_into_rootfs(out_dir: &Path, rootfs: &Path) -> Result<(), String> {
+    let usr_local = rootfs.join("usr/local");
+    copy_rootfs_into_staging(out_dir, &usr_local)?;
+
+    // Mirror Wayland sessions (e.g. `shady.desktop`, `shady-safe.desktop`) into `/usr/share/wayland-sessions`
+    // so GDM automatically offers them on the login screen!
+    let ws_src = out_dir.join("share/wayland-sessions");
+    if ws_src.exists() {
+        copy_rootfs_into_staging(&ws_src, &rootfs.join("usr/share/wayland-sessions"))?;
+    }
+    // Mirror systemd user targets (e.g. `shady-session.target`) into `/usr/lib/systemd/user`
+    let su_src = out_dir.join("lib/systemd/user");
+    if su_src.exists() {
+        copy_rootfs_into_staging(&su_src, &rootfs.join("usr/lib/systemd/user"))?;
+    }
+    Ok(())
+}
+
+fn install_app_desktop_assets(
+    os_rootfs: &Path,
+    embedded_dir: &Path,
+    exposed_bins: &[String],
+) -> Result<(), String> {
+    let apps_src = embedded_dir.join("usr/share/applications");
+    if apps_src.exists() {
+        let apps_dst = os_rootfs.join("usr/local/share/applications");
+        fs::create_dir_all(&apps_dst).map_err(|e| format!("mkdir applications: {}", e))?;
+        if let Ok(rd) = fs::read_dir(&apps_src) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !name.ends_with(".desktop") {
+                    continue;
+                }
+                if let Ok(mut content) = fs::read_to_string(entry.path()) {
+                    for bin in exposed_bins {
+                        content = content.replace(
+                            &format!("Exec=/usr/bin/{}", bin),
+                            &format!("Exec=/usr/local/bin/{}", bin),
+                        );
+                    }
+                    let _ = fs::write(apps_dst.join(&name), content);
+                }
+            }
+        }
+    }
+    let icons_src = embedded_dir.join("usr/share/icons");
+    if icons_src.exists() {
+        let _ = copy_rootfs_into_staging(&icons_src, &os_rootfs.join("usr/local/share/icons"));
+    }
+    Ok(())
 }
 
 fn resolve_and_fetch_env_with_index(
@@ -263,8 +611,8 @@ fn resolve_and_fetch_env_with_index(
     })
 }
 
-/// Resolves a Debian/Alpine kernel package — if it's a metapackage like `linux-image-cloud-amd64`,
-/// follows its `linux-image-6.*` dependency to the actual kernel image package!
+/// Resolves a Debian/Alpine kernel package — if it's a metapackage like `linux-image-cloud-amd64`
+/// or `linux-image-amd64`, follows its `linux-image-6.*` dependency to the actual kernel image package!
 fn resolve_kernel_meta(index: &RegistryIndex, kref: &PkgRef) -> Result<PackageMeta, String> {
     let hyphenated = kref.name.replace('_', "-");
     let first = index
@@ -278,7 +626,6 @@ fn resolve_kernel_meta(index: &RegistryIndex, kref: &PkgRef) -> Result<PackageMe
         })?
         .clone();
 
-    // Debian metapackages like `linux-image-cloud-amd64` or `linux-image-amd64` depend on `linux-image-<ver>-...`
     for dep in &first.depends {
         let primary = dep.split('|').next().unwrap_or(dep).trim();
         let cap = registry::strip_version_constraint(primary);
@@ -318,13 +665,21 @@ fn ensure_bootable_fhs_layout(rootfs: &Path) -> Result<(), String> {
         "tmp",
         "run",
         "root",
+        "home",
+        "boot",
+        "var/log",
+        "var/lib/graft",
         "etc",
         "etc/graft",
         "etc/profile.d",
         "bin",
         "sbin",
         "usr/bin",
+        "usr/sbin",
         "usr/local/bin",
+        "usr/local/sbin",
+        "usr/local/share/applications",
+        "usr/share/wayland-sessions",
         "lib",
         "lib64",
         "usr/lib",
@@ -348,6 +703,14 @@ fn ensure_bootable_fhs_layout(rootfs: &Path) -> Result<(), String> {
         }
     }
 
+    for multiarch in ["x86_64-linux-gnu", "aarch64-linux-gnu"] {
+        let usr_ma = rootfs.join("usr/lib").join(multiarch);
+        let lib_ma = rootfs.join("lib").join(multiarch);
+        if usr_ma.exists() && lib_ma.symlink_metadata().is_err() {
+            let _ = symlink(format!("/usr/lib/{}", multiarch), &lib_ma);
+        }
+    }
+
     // Ensure `/bin/sh` exists (prefer `/usr/bin/bash`, `/bin/bash`, or `busybox`)
     let bin_sh = rootfs.join("bin/sh");
     if bin_sh.symlink_metadata().is_err() {
@@ -365,7 +728,6 @@ fn ensure_bootable_fhs_layout(rootfs: &Path) -> Result<(), String> {
         }
     }
 
-    // Wire essential busybox applets (mount, hostname, poweroff, reboot, ps, etc.) when busybox-static is present
     let busybox_target = if rootfs.join("bin/busybox").symlink_metadata().is_ok() {
         Some("/bin/busybox")
     } else if rootfs.join("usr/bin/busybox").symlink_metadata().is_ok() {
@@ -392,7 +754,8 @@ fn ensure_bootable_fhs_layout(rootfs: &Path) -> Result<(), String> {
 }
 
 /// Generates zero-patch executable shims in `/usr/local/bin/<name>` inside the booted OS
-/// that run each cross-distro binary via its own embedded dynamic linker under `/graft/apps/<hash>`.
+/// that run each cross-distro binary via its own embedded dynamic linker under `/graft/apps/<hash>`,
+/// preserving Wayland/X11/IME/DBus environment for GUI apps as well as CLI pipelines!
 fn install_in_os_shims(
     os_rootfs: &Path,
     embedded_dir: &Path,
@@ -416,7 +779,6 @@ fn install_in_os_shims(
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                // Skip generic shell/busybox shims so isolated apps don't shadow the base OS shell
                 if matches!(name.as_str(), "sh" | "ash" | "busybox" | "ldd") {
                     continue;
                 }
@@ -428,8 +790,14 @@ fn install_in_os_shims(
                 }
                 let shim_path = shim_dir.join(&name);
                 let script = format!(
-                    "#!/bin/sh\nexec '{}/{}' --argv0 '{}' --library-path '{}' '{}/{}/{}' \"$@\"\n",
-                    app_prefix, loader_rel, name, lib_paths, app_prefix, bin_sub, name
+                    "#!/bin/sh\n\
+                     export XDG_DATA_DIRS=\"${{XDG_DATA_DIRS:-/usr/local/share:/usr/share}}:{app_prefix}/usr/share\"\n\
+                     exec '{app_prefix}/{loader_rel}' --argv0 '{name}' --library-path '{lib_paths}' '{app_prefix}/{bin_sub}/{name}' \"$@\"\n",
+                    app_prefix = app_prefix,
+                    loader_rel = loader_rel,
+                    name = name,
+                    lib_paths = lib_paths,
+                    bin_sub = bin_sub
                 );
                 fs::write(&shim_path, script)
                     .map_err(|e| format!("write in-OS shim {}: {}", name, e))?;
@@ -493,8 +861,9 @@ fn write_declarative_etc(
     let os_release = format!(
         "NAME=\"GraftOS\"\n\
          ID=graftos\n\
+         ID_LIKE=debian\n\
          PRETTY_NAME=\"GraftOS (Rootstock: {})\"\n\
-         VERSION_ID=\"0.2-gen{}\"\n\
+         VERSION_ID=\"0.3-gen{}\"\n\
          HOME_URL=\"https://github.com/graft-os\"\n",
         spec.base.domain, gen_id
     );
@@ -502,8 +871,9 @@ fn write_declarative_etc(
         .map_err(|e| format!("write /etc/os-release: {}", e))?;
 
     let mut gen_txt = format!(
-        "  Generation : #{}\n  Rootstock  : {}\n  Kernel     : {}\n",
+        "  Generation : #{}\n  Init       : {}\n  Rootstock  : {}\n  Kernel     : {}\n",
         gen_id,
+        spec.init,
         spec.base.domain,
         kernel_ver.unwrap_or("external")
     );
@@ -520,7 +890,6 @@ fn write_declarative_etc(
     fs::write(rootfs.join("etc/graft/generation.txt"), gen_txt)
         .map_err(|e| format!("write generation.txt: {}", e))?;
 
-    // Write declarative environment vars into /etc/profile.d/graft-vars.sh
     if !spec.vars.is_empty() {
         let mut prof = String::new();
         for (k, v) in &spec.vars {
@@ -530,7 +899,6 @@ fn write_declarative_etc(
             .map_err(|e| format!("write graft-vars.sh: {}", e))?;
     }
 
-    // Write all user-declared `system.files`
     for (path_str, content) in &spec.files {
         let rel = path_str.trim_start_matches('/');
         if rel.is_empty() || rel.contains("..") {
@@ -561,7 +929,6 @@ fn install_init(
         return Ok(());
     }
 
-    // Default zero-dependency POSIX PID 1 bootstrapper (uses Debian Trixie's busybox-static / bash)
     let mut env_exports = String::new();
     for (k, v) in &spec.vars {
         env_exports.push_str(&format!("export {}='{}'\n", k, v.replace('\'', "'\\''")));
@@ -624,7 +991,7 @@ fn copy_rootfs_into_staging(src: &Path, dst: &Path) -> Result<(), String> {
     for entry_res in fs::read_dir(src).map_err(|e| format!("read_dir {}: {}", src.display(), e))? {
         let entry = entry_res.map_err(|e| format!("dir entry: {}", e))?;
         let fname = entry.file_name();
-        if fname == ".graft-complete" {
+        if fname == ".graft-complete" || fname == ".graft-modes.json" {
             continue;
         }
         let s = entry.path();
