@@ -5,7 +5,3 @@ members = [
 ]
 resolver = "2"
 
-# Develop graft-os against the sibling checkout of graft (`../graft`) instead of the pinned
-# git revision. Remove this section (or run `cargo update -p graft`) to build from GitHub.
-[patch."https://github.com/graft-os/graft.git"]
-graft = { path = "../graft" }

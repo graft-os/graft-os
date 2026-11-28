@@ -58,8 +58,12 @@ nix-shell -p qemu --run "$(cargo run -p graft-os -- qemu --dry-run)"
 
 ## Development
 
-`Cargo.toml` patches the `graft` git dependency to the sibling checkout `../graft`. Remove the
-`[patch]` section to build against the GitHub revision once graft's changes are pushed.
+To hack on graft and graft-os together, temporarily add to `Cargo.toml`:
+
+```toml
+[patch."https://github.com/graft-os/graft.git"]
+graft = { path = "../graft" }
+```
 
 ## License
 
