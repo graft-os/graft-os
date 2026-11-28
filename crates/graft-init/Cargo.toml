@@ -1,9 +1,11 @@
 [package]
 name = "graft-init"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Minimal Rust PID 1 (/init) for GraftOS"
+description = "Minimal Rust PID 1 (/init) and declarative service supervisor for GraftOS"
 
 [dependencies]
 libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

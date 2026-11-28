@@ -19,6 +19,8 @@ pub struct GenerationManifest {
     pub initramfs_entries: usize,
     pub base_packages: BTreeMap<String, String>,
     pub isolated_apps: Vec<IsolatedAppRecord>,
+    #[serde(default)]
+    pub services: Vec<String>,
     pub declarative_files: Vec<String>,
 }
 
@@ -209,6 +211,9 @@ pub fn render_diff(a: &GenerationManifest, b: &GenerationManifest) -> String {
         .collect();
     if apps_a != apps_b {
         out.push_str(&format!("  isolated apps: {:?} -> {:?}\n", apps_a, apps_b));
+    }
+    if a.services != b.services {
+        out.push_str(&format!("  services : {:?} -> {:?}\n", a.services, b.services));
     }
 
     out

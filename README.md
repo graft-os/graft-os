@@ -1,58 +1,20 @@
 # `graft-os`
 
-> **GraftOS** — A declarative, immutable Linux distribution powered by [`graft`](https://github.com/graft-os/graft), using **Debian 13 (`trixie`)** as its Rootstock and **zero-patch isolated cross-distro apps** (Alpine / Arch) side-by-side.
+> **GraftOS** — A declarative, immutable Linux distribution powered by [`graft`](https://github.com/graft-os/graft), using **Debian 13 (`trixie`)** as its Rootstock, **zero-patch isolated cross-distro apps** (Alpine / Arch), a **declarative service manager**, and a **pure-Rust bootable UEFI ISO builder** (GRUB + EFI Stub).
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 ---
 
-## What makes GraftOS different from NixOS?
+## Highlights
 
-| | NixOS | **GraftOS** |
-| :--- | :--- | :--- |
-| **Packages** | Must rebuild the entire Linux ecosystem from source (`nixpkgs` + Hydra) | **Siphons prebuilt binaries** from **Debian 13 (`trixie`)** as Rootstock — zero world-rebuilds |
-| **Configuration Language** | Untyped Nix DSL (`lib.mkMerge`, `lib.mkForce`, `overlays`) | Statically typed **`graft`** functional DSL (`&` algebraic merge, `self`/`super`, local imports, `Pkg<AbiDomain>`) |
-| **Cross-Distro Mixing** | Hardcoded `/nix/store` `patchelf` | **`isolate(...)` shims** embed Alpine (`musl`) or Arch (`glibc`) apps under `/graft/apps/<hash>` with **zero `patchelf`** |
-| **System Generations** | Atomic `/nix/var/nix/profiles/system` | Atomic `~/.graft-os/generations/<N>` (`vmlinuz` + reproducible pure-Rust `initramfs.cpio.gz` + `graft.lock`) |
-
----
-
-## Workspace Layout
-
-- `crates/graft-os`: Declarative OS image builder (`check`, `build`, `switch`, `generations`, `rollback`, `diff`, `inspect`, `qemu`) + reproducible pure-Rust SVR4 `newc` `cpio.gz` initramfs writer
-- `crates/graft-init`: Minimal Rust PID 1 (`/init`) — mounts `/proc`, `/sys`, `/dev`, `/tmp`, `/run`, applies `/etc/hostname`, renders GraftOS banner & `/etc/motd`, spawns interactive shell & reaps zombies
-- `systems/minimal-debian.graft`: Bootable **Debian 13 (`trixie`)** Rootstock + isolated **Alpine 3.21 (`musl`) `jq`**
-- `systems/workstation.graft`: Inherits `minimal-debian.graft` via local module `import` + `&` merge
-
----
-
-## Example: `systems/minimal-debian.graft`
-
-```ml
-import debian from registry.debian { release = "trixie", arch = "x86_64" }
-import alpine from registry.alpine { release = "3.21", arch = "x86_64" }
-
-let default = system {
-  hostname = "graft-trixie",
-  kernel   = debian.linux-image-cloud-amd64,
-
-  base = compose debian.{
-    busybox-static,
-    bash,
-    coreutils,
-    mawk,
-  },
-
-  -- Alpine musl `jq` runs right inside Debian Trixie glibc OS via zero-patch shim!
-  apps = [
-    isolate alpine.jq,
-  ],
-
-  files = {
-    "/etc/motd" = "Welcome to GraftOS (Debian 13 Trixie Rootstock)!\n",
-  },
-}
-```
+- **Zero World-Rebuilds**: Siphons prebuilt **Debian 13 (`trixie`)** kernel (`vmlinuz`) + glibc Rootstock directly into CAS.
+- **Cross-Distro Isolated Apps (`isolate(...)`)**: Embeds Alpine (`musl`) or Arch (`glibc`) binaries under `/graft/apps/<hash>` with `/usr/local/bin/<bin>` shims — zero `patchelf`, compile-time ABI safety.
+- **Declarative Service Manager (`services = { ... }`)**: Build-time topological dependency sorting (`after = [...]`) with cycle detection, Rust PID 1 supervision (`crates/graft-init`), and in-OS `graft-ctl {status|start|stop|restart|logs}`.
+- **Pure-Rust Bootable UEFI ISO (`graft-os iso`)**: Builds spec-compliant **ISO9660 + El Torito (`0xEF`) + FAT32 ESP (`efiboot.img`)** without `xorriso` or `grub-mkrescue`:
+  - `--bootloader grub` *(default)*: Siphons Debian Trixie's monolithic UEFI GRUB (`grub-efi-amd64-bin`) and generates a **multi-generation GRUB boot menu**!
+  - `--bootloader efi-stub`: Direct Linux UEFI Stub boot (`vmlinuz` as `/EFI/BOOT/BOOTX64.EFI` + `startup.nsh`).
+- **Atomic OS Generations**: `graft-os switch`, `graft-os generations`, `graft-os diff`, and `graft-os rollback`.
 
 ---
 
@@ -62,18 +24,19 @@ let default = system {
 # 1. Static type check
 cargo run -p graft-os -- check systems/minimal-debian.graft
 
-# 2. Build & atomically switch to Generation #1 (downloads Debian Trixie kernel + userland + Alpine jq)
+# 2. Build & atomically switch to Generation #1 (Debian Trixie + Alpine jq + services)
 cargo run -p graft-os -- switch systems/minimal-debian.graft
 
 # 3. Build & switch to Workstation Generation #2 and diff against #1
 cargo run -p graft-os -- switch systems/workstation.graft
 cargo run -p graft-os -- generations
 cargo run -p graft-os -- diff 1 2
-cargo run -p graft-os -- rollback
 
-# 4. Boot GraftOS in QEMU!
-cargo run -p graft-os -- qemu
-# Or on NixOS without global QEMU installed:
+# 4. Build a bootable UEFI ISO (GRUB multi-generation menu OR direct Linux EFI Stub!)
+cargo run -p graft-os -- iso --bootloader grub -o graftos-grub.iso
+cargo run -p graft-os -- iso --bootloader efi-stub -o graftos-efistub.iso
+
+# 5. Boot directly in QEMU (kernel+initrd)
 nix-shell -p qemu --run "$(cargo run -p graft-os -- qemu --dry-run)"
 ```
 

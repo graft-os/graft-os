@@ -1,8 +1,19 @@
+use serde::Deserialize;
+use std::collections::HashMap;
 use std::ffi::CString;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+
+#[derive(Debug, Clone, Deserialize)]
+struct ServiceEntry {
+    name: String,
+    description: String,
+    exec: String,
+    restart: String,
+    enabled: bool,
+}
 
 fn mount_fs(source: &str, target: &str, fstype: &str, flags: libc::c_ulong) {
     let _ = fs::create_dir_all(target);
@@ -37,12 +48,62 @@ fn set_hostname_from_etc() -> String {
 }
 
 fn pick_shell() -> &'static str {
-    for cand in ["/usr/bin/bash", "/bin/bash", "/bin/sh", "/usr/bin/sh", "/bin/busybox"] {
+    for cand in [
+        "/usr/bin/bash",
+        "/bin/bash",
+        "/bin/sh",
+        "/usr/bin/sh",
+        "/bin/busybox",
+    ] {
         if Path::new(cand).exists() {
             return cand;
         }
     }
     "/bin/sh"
+}
+
+fn load_services() -> Vec<ServiceEntry> {
+    let Ok(data) = fs::read_to_string("/etc/graft/services.json") else {
+        return Vec::new();
+    };
+    serde_json::from_str(&data).unwrap_or_default()
+}
+
+fn spawn_service(svc: &ServiceEntry) -> Option<u32> {
+    let _ = fs::create_dir_all("/run/graft-sv");
+    let _ = fs::create_dir_all("/var/log/graft");
+    let log_path = format!("/var/log/graft/{}.log", svc.name);
+    let log_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .ok();
+
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", &svc.exec])
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+        .stdin(Stdio::null());
+
+    if let Some(f) = log_file {
+        if let Ok(f2) = f.try_clone() {
+            cmd.stdout(Stdio::from(f)).stderr(Stdio::from(f2));
+        }
+    }
+
+    match cmd.spawn() {
+        Ok(child) => {
+            let pid = child.id();
+            let _ = fs::write(format!("/run/graft-sv/{}.pid", svc.name), format!("{}\n", pid));
+            let _ = fs::write(format!("/run/graft-sv/{}.state", svc.name), "running\n");
+            println!("  [ OK ] Started {} ({}, pid={})", svc.name, svc.description, pid);
+            Some(pid)
+        }
+        Err(e) => {
+            let _ = fs::write(format!("/run/graft-sv/{}.state", svc.name), "failed\n");
+            eprintln!("  [FAIL] Could not start {}: {}", svc.name, e);
+            None
+        }
+    }
 }
 
 fn main() {
@@ -56,7 +117,7 @@ fn main() {
     // 2. Apply declarative hostname
     let hostname = set_hostname_from_etc();
 
-    // 3. Print GraftOS banner & declarative MOTD
+    // 3. Print GraftOS banner
     println!();
     println!("============================================================");
     println!("  GraftOS — Declarative Immutable Linux (Debian Trixie)");
@@ -65,13 +126,48 @@ fn main() {
     if let Ok(gen_info) = fs::read_to_string("/etc/graft/generation.txt") {
         print!("{}", gen_info);
     }
+
+    // 4. Start declarative services in topological order & track supervised PIDs
+    let services = load_services();
+    let mut supervised: HashMap<i32, ServiceEntry> = HashMap::new();
+    if !services.is_empty() {
+        println!("[graft-init] Starting declarative services...");
+        for svc in services {
+            if !svc.enabled {
+                let _ = fs::create_dir_all("/run/graft-sv");
+                let _ = fs::write(format!("/run/graft-sv/{}.state", svc.name), "disabled\n");
+                continue;
+            }
+            if svc.restart == "no" {
+                // Oneshot: run synchronously in dependency order
+                let status = Command::new("/bin/sh")
+                    .args(["-c", &svc.exec])
+                    .env("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+                    .status();
+                let _ = fs::create_dir_all("/run/graft-sv");
+                match status {
+                    Ok(s) if s.success() => {
+                        let _ = fs::write(format!("/run/graft-sv/{}.state", svc.name), "exited(ok)\n");
+                        println!("  [ OK ] Completed oneshot {} ({})", svc.name, svc.description);
+                    }
+                    _ => {
+                        let _ = fs::write(format!("/run/graft-sv/{}.state", svc.name), "failed\n");
+                        eprintln!("  [FAIL] Oneshot {} failed", svc.name);
+                    }
+                }
+            } else if let Some(pid) = spawn_service(&svc) {
+                supervised.insert(pid as i32, svc);
+            }
+        }
+    }
+
     if let Ok(motd) = fs::read_to_string("/etc/motd") {
         println!();
         print!("{}", motd);
     }
     println!();
 
-    // 4. Spawn interactive shell and reap zombie processes as PID 1
+    // 5. Spawn interactive shell and supervise services + reap zombies in PID 1 loop
     let shell_bin = pick_shell();
     loop {
         let mut cmd = Command::new(shell_bin);
@@ -95,13 +191,31 @@ fn main() {
 
         match cmd.spawn() {
             Ok(mut child) => {
-                let _ = child.wait();
-                // Reap any orphaned zombie children
+                let shell_pid = child.id() as i32;
                 loop {
                     let mut status: libc::c_int = 0;
-                    let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+                    let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
                     if pid <= 0 {
                         break;
+                    }
+                    if pid == shell_pid {
+                        let _ = child.try_wait();
+                        break;
+                    }
+                    if let Some(svc) = supervised.remove(&pid) {
+                        let exited_ok = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
+                        let should_restart = svc.restart == "always"
+                            || (svc.restart == "on-failure" && !exited_ok);
+                        if should_restart {
+                            if let Some(new_pid) = spawn_service(&svc) {
+                                supervised.insert(new_pid as i32, svc);
+                            }
+                        } else {
+                            let _ = fs::write(
+                                format!("/run/graft-sv/{}.state", svc.name),
+                                if exited_ok { "stopped\n" } else { "failed\n" },
+                            );
+                        }
                     }
                 }
                 println!("[graft-init] shell exited; respawning...");

@@ -1,6 +1,6 @@
 -- GraftOS Workstation Profile
--- Demonstrates composing OS configurations via local module import + `&` deep merge
--- (replaces NixOS's `imports = [...]` / `lib.mkMerge` / `lib.mkForce` with one typed operator!)
+-- Inherits `minimal-debian.graft` via local module import + `&` deep merge:
+-- adds Alpine `curl` AND adds a declarative local status HTTP service!
 
 import minimal from "./minimal-debian.graft"
 import alpine  from registry.alpine { release = "3.21", arch = "x86_64" }
@@ -12,8 +12,18 @@ let default = minimal.default & {
     isolate alpine.curl,
   ],
 
+  -- Override or extend declarative services cleanly (no lib.mkForce boilerplate!)
+  services = {
+    boot-report = {
+      description = "Generate JSON system summary at boot using isolated Alpine jq",
+      exec = cmd "jq -n --arg host \"$(cat /etc/hostname)\" '{host:$host,status:\"ready\"}' > /run/graft-boot.json",
+      restart = "no",
+      after = ["loopback", "syslog"],
+    },
+  },
+
   files = {
-    "/etc/motd" = "Welcome to GraftOS Workstation (inherited from minimal-debian.graft)!\n",
+    "/etc/motd" = "Welcome to GraftOS Workstation (inherited from minimal-debian.graft)!\nTry: graft-ctl status && cat /run/graft-boot.json\n",
     "/etc/graft/profile" = "workstation\n",
   },
 }

@@ -1,6 +1,6 @@
 -- GraftOS Minimal System Definition (Debian 13 "trixie" Rootstock)
--- Siphons prebuilt Debian Trixie kernel + userland into CAS and mixes
--- an isolated Alpine Linux 3.21 (musl) `jq` binary with zero patchelf!
+-- Siphons prebuilt Debian Trixie kernel + userland into CAS, mixes an isolated
+-- Alpine Linux 3.21 (musl) `jq` binary, and configures declarative services!
 
 import debian from registry.debian { release = "trixie", arch = "x86_64" }
 import alpine from registry.alpine { release = "3.21", arch = "x86_64" }
@@ -8,7 +8,7 @@ import alpine from registry.alpine { release = "3.21", arch = "x86_64" }
 let default = system {
   hostname = "graft-trixie",
 
-  -- Debian Trixie slim cloud/VM Linux kernel (metapackage auto-resolved to linux-image-6.*-cloud-amd64)
+  -- Debian Trixie slim cloud/VM Linux kernel (metapackage auto-resolved to linux-image-6.12.*-cloud-amd64)
   kernel = debian.linux-image-cloud-amd64,
 
   -- Base Rootstock: Debian 13 (trixie) glibc userland
@@ -24,8 +24,24 @@ let default = system {
     isolate alpine.jq,
   ],
 
+  -- Declarative Service Manager (topologically ordered at build time, supervised by graft-init / graft-ctl)
+  services = {
+    loopback = {
+      description = "Bring up loopback network interface",
+      exec = cmd "ip link set lo up 2>/dev/null || true",
+      restart = "no",
+      after = [],
+    },
+    syslog = {
+      description = "BusyBox system log daemon",
+      exec = cmd "/bin/busybox syslogd -n -O /var/log/messages",
+      restart = "always",
+      after = ["loopback"],
+    },
+  },
+
   files = {
-    "/etc/motd" = "Welcome to GraftOS (Debian 13 Trixie Rootstock + Isolated Alpine Apps)!\nTry running: echo '{\"os\":\"GraftOS\"}' | jq . | mawk '{ print toupper($0) }'\n",
+    "/etc/motd" = "Welcome to GraftOS (Debian 13 Trixie Rootstock + Isolated Alpine Apps)!\nTry:\n  graft-ctl status\n  echo '{\"os\":\"GraftOS\"}' | jq . | mawk '{ print toupper($0) }'\n",
     "/etc/profile.d/graft.sh" = "export GRAFT_OS=1\nexport EDITOR=vi\n",
   },
 

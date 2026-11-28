@@ -2,6 +2,7 @@ use crate::cpio;
 use crate::generations::{
     now_unix, save_manifest, GenerationManifest, GenerationStore, IsolatedAppRecord,
 };
+use crate::services;
 use graft::lang::eval::{EnvSpec, PkgRef, SystemSpec};
 use graft::registry::{self, solver, PackageMeta, RegistryIndex};
 use graft::store::lockfile::{LockedEnv, LockedPackage, Lockfile};
@@ -160,9 +161,31 @@ pub fn build_system_generation(
         });
     }
 
-    // 4. Write declarative system configuration files & PID 1 (/init)
-    eprintln!("==> [4/5] Applying declarative files & PID 1 (/init)...");
-    write_declarative_etc(&stage_rootfs, spec, gen_id, kernel_ver.as_deref(), &app_records)?;
+    // 4. Compile declarative services, write system files & PID 1 (/init)
+    eprintln!(
+        "==> [4/5] Compiling {} declarative service(s), files & PID 1 (/init)...",
+        spec.services.len()
+    );
+    let compiled_services = services::compile_services(&spec.services)?;
+    services::install_services_into_rootfs(&stage_rootfs, &compiled_services)?;
+    let service_names: Vec<String> = compiled_services
+        .iter()
+        .map(|s| {
+            format!(
+                "{}({})",
+                s.name,
+                if s.enabled { s.restart.as_str() } else { "disabled" }
+            )
+        })
+        .collect();
+    write_declarative_etc(
+        &stage_rootfs,
+        spec,
+        gen_id,
+        kernel_ver.as_deref(),
+        &app_records,
+        &service_names,
+    )?;
     install_init(&stage_rootfs, spec, opts.init_bin.as_deref())?;
 
     // 5. Pack reproducible SVR4 newc initramfs.cpio.gz
@@ -193,6 +216,7 @@ pub fn build_system_generation(
         initramfs_entries: entry_count,
         base_packages: base_pkgs_map,
         isolated_apps: app_records,
+        services: service_names,
         declarative_files: spec.files.keys().cloned().collect(),
     };
 
@@ -461,6 +485,7 @@ fn write_declarative_etc(
     gen_id: u64,
     kernel_ver: Option<&str>,
     apps: &[IsolatedAppRecord],
+    service_names: &[String],
 ) -> Result<(), String> {
     fs::write(rootfs.join("etc/hostname"), format!("{}\n", spec.hostname))
         .map_err(|e| format!("write /etc/hostname: {}", e))?;
@@ -469,7 +494,7 @@ fn write_declarative_etc(
         "NAME=\"GraftOS\"\n\
          ID=graftos\n\
          PRETTY_NAME=\"GraftOS (Rootstock: {})\"\n\
-         VERSION_ID=\"0.1-gen{}\"\n\
+         VERSION_ID=\"0.2-gen{}\"\n\
          HOME_URL=\"https://github.com/graft-os\"\n",
         spec.base.domain, gen_id
     );
@@ -488,6 +513,9 @@ fn write_declarative_etc(
             .map(|a| format!("{} ({})", a.primary_pkg, a.domain))
             .collect();
         gen_txt.push_str(&format!("  Isolated   : {}\n", app_summary.join(", ")));
+    }
+    if !service_names.is_empty() {
+        gen_txt.push_str(&format!("  Services   : {}\n", service_names.join(", ")));
     }
     fs::write(rootfs.join("etc/graft/generation.txt"), gen_txt)
         .map_err(|e| format!("write generation.txt: {}", e))?;
@@ -561,6 +589,10 @@ echo "  GraftOS — Declarative Immutable Linux"
 echo "  Host: $(cat /etc/hostname 2>/dev/null || echo graftos)"
 echo "============================================================"
 [ -f /etc/graft/generation.txt ] && cat /etc/graft/generation.txt
+if [ -x /usr/local/bin/graft-ctl ]; then
+  echo "[graft-init] Starting declarative services..."
+  /usr/local/bin/graft-ctl boot
+fi
 echo ""
 [ -f /etc/motd ] && cat /etc/motd
 echo ""

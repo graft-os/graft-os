@@ -1,6 +1,8 @@
 mod cpio;
 mod generations;
 mod image;
+mod iso;
+mod services;
 
 use clap::{Parser, Subcommand};
 use generations::{render_diff, GenerationStore};
@@ -8,6 +10,7 @@ use graft::lang;
 use graft::lang::eval::{SystemSpec, Value};
 use graft::store::Store;
 use image::BuildSystemOptions;
+use iso::Bootloader;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -66,6 +69,18 @@ enum Commands {
     Diff { from: u64, to: u64 },
     /// Inspect manifest details of a generation (defaults to current)
     Inspect { id: Option<u64> },
+    /// Build a bootable UEFI ISO9660 image (pure Rust, zero xorriso/grub-mkrescue required!)
+    Iso {
+        /// Optional generation ID to boot by default (defaults to current)
+        #[arg(long)]
+        gen: Option<u64>,
+        /// Bootloader mode: `grub` (Debian Trixie UEFI GRUB with multi-generation menu) or `efi-stub` (direct Linux UEFI Stub)
+        #[arg(long, default_value = "grub")]
+        bootloader: String,
+        /// Output .iso file path
+        #[arg(short, long, default_value = "graftos.iso")]
+        output: PathBuf,
+    },
     /// Boot a generation in QEMU (or print the exact QEMU command if qemu-system-x86_64 isn't installed)
     Qemu {
         /// Optional generation ID (defaults to current)
@@ -202,6 +217,43 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             );
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Iso {
+            gen,
+            bootloader,
+            output,
+        } => {
+            let gen_store = GenerationStore::open(GenerationStore::default_root())?;
+            let cas = Store::open(Store::default_root())?;
+            let target_id = gen
+                .or_else(|| gen_store.current_id())
+                .ok_or("no current generation; run `graft-os switch` first")?;
+            let bl = match bootloader.as_str() {
+                "grub" => Bootloader::Grub,
+                "efi-stub" | "efistub" => Bootloader::EfiStub,
+                other => {
+                    return Err(format!(
+                        "unknown bootloader '{}' (expected 'grub' or 'efi-stub')",
+                        other
+                    ))
+                }
+            };
+            let res = iso::build_bootable_iso(&gen_store, &cas, target_id, bl, &output)?;
+            println!();
+            println!(
+                "CREATED Bootable UEFI ISO: {} ({:.2} MB)",
+                res.iso_path.display(),
+                res.iso_bytes as f64 / (1024.0 * 1024.0)
+            );
+            println!("  Bootloader  : {}", res.bootloader.label());
+            println!("  Generations : {:?}", res.included_generations);
+            println!("  SHA256      : {}", res.iso_sha256);
+            println!("  Boot in QEMU (UEFI/OVMF):");
+            println!(
+                "    qemu-system-x86_64 -m 512M -bios /usr/share/OVMF/OVMF_CODE.fd -cdrom '{}' -nographic",
+                res.iso_path.display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         Commands::Qemu {
             id,
             memory,
@@ -330,5 +382,8 @@ fn print_built_summary(built: &image::BuiltGeneration, switched: bool) {
                 app.domain, app.primary_pkg, app.exposed_bins
             );
         }
+    }
+    if !m.services.is_empty() {
+        println!("  Services   : {:?}", m.services);
     }
 }
