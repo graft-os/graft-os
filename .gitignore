@@ -6,3 +6,6 @@
 graft-os.lock
 *.swp
 .DS_Store
+
+# Personal machine configs (kept locally, not published)
+systems/jihoo-*.graft

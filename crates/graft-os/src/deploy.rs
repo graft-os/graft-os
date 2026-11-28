@@ -522,7 +522,7 @@ mod tests {
             services: vec![],
             enable_units: vec!["gdm.service".into()],
             kernel_params: vec!["quiet".into()],
-            root_device: Some("/dev/disk/by-uuid/8ecbe27a-0f17-4ffa-aa23-24a85cddefb8".into()),
+            root_device: Some("/dev/disk/by-uuid/00000000-0000-0000-0000-000000000001".into()),
             root_fs_type: Some("btrfs".into()),
             special_modes: BTreeMap::new(),
             owners: BTreeMap::new(),
@@ -536,7 +536,7 @@ mod tests {
         assert!(entry.contains("linux   /EFI/graft/gen-3/vmlinuz"));
         assert!(entry.contains("initrd  /EFI/graft/gen-3/initrd.img"));
         assert!(entry.contains(
-            "options root=UUID=8ecbe27a-0f17-4ffa-aa23-24a85cddefb8 rootfstype=btrfs rootflags=subvol=@graft-gen-3 rw init=/sbin/init quiet"
+            "options root=UUID=00000000-0000-0000-0000-000000000001 rootfstype=btrfs rootflags=subvol=@graft-gen-3 rw init=/sbin/init quiet"
         ));
     }
 }

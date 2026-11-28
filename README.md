@@ -41,7 +41,7 @@ cargo run -p graft-os -- iso --bootloader grub -o graftos-grub.iso
 cargo run -p graft-os -- iso --bootloader efi-stub -o graftos-efistub.iso
 
 # 4b. Dry-run: resolve every environment (solver errors, download size) without fetching
-cargo run -p graft-os -- plan systems/jihoo-nixos.graft
+cargo run -p graft-os -- plan systems/nixos-port.example.graft
 
 # 4c. Deploy into a fresh Btrfs subvolume (as root) and make it the boot default
 #     (--replace updates a non-empty root in place; /home, /var and machine state are kept)
