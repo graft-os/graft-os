@@ -13,8 +13,8 @@
 
 import debian   from registry.debian { release = "trixie", arch = "x86_64" }
 import arch     from registry.arch   { release = "latest", arch = "x86_64" }
-import shady    from "../../gloaming-dusk/shady/graft.graft"
-import shadyMcp from "../../gloaming-dusk/shady-mcp/graft.graft"
+import shady    from "../../../gloaming-dusk/shady/graft.graft"
+import shadyMcp from "../../../gloaming-dusk/shady-mcp/graft.graft"
 
 let base_nixos_port = system {
   hostname = "nixos",
@@ -158,6 +158,10 @@ let base_nixos_port = system {
       shell          = "/bin/bash",
       is_normal_user = true,
       groups         = [ "networkmanager", "wheel" ],
+      -- Applied only when the account has no password yet (like NixOS `initialPassword`);
+      -- an existing hash on the target is always kept. Change it with `passwd` after first login,
+      -- or pin one declaratively with `password_hash = "$6$..."` (`mkpasswd -m sha-512`).
+      initial_password = "changeme",
     },
   },
 

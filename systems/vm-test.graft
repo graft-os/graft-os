@@ -1,0 +1,63 @@
+-- GraftOS VM smoke test (used by `tests/vm-test.sh`)
+-- Boots a systemd disk rootfs through the Stage-1 switch_root initrd in QEMU and checks
+-- build-time activation (alternatives, sysusers, modules.dep), users and declared services.
+
+import debian from registry.debian { release = "trixie", arch = "x86_64" }
+
+let default = system {
+  hostname = "graft-vmtest",
+  init = "systemd",
+  timezone = "Asia/Seoul",
+
+  kernel = debian.linux-image-amd64,
+  kernel_modules = {
+    initrd = [ "virtio_blk", "virtio_pci", "ext4" ],
+    boot   = [],
+  },
+  filesystems = {
+    "/" = { device = "/dev/vda", fsType = "ext4", options = [ "rw" ] },
+  },
+  bootloader = {
+    kind = "systemd-boot",
+    kernel_params = [ "console=ttyS0" ],
+  },
+
+  base = compose debian.{
+    systemd,
+    systemd-sysv,
+    udev,
+    dbus,
+    busybox-static,
+    bash,
+    coreutils,
+    util-linux,
+    kmod,
+    mawk,
+    vim-tiny,
+    login,
+    passwd,
+    liblzma5,
+  },
+
+  users = {
+    tester = {
+      uid = 1000,
+      groups = [ "wheel" ],
+      is_normal_user = true,
+      initial_password = "test",
+    },
+  },
+
+  services = {
+    vmtest = {
+      description = "GraftOS VM smoke test",
+      exec = cmd "/bin/sh /usr/local/sbin/graft-vmtest",
+      restart = "no",
+      after = [],
+    },
+  },
+
+  files = {
+    "/usr/local/sbin/graft-vmtest" = "#!/bin/sh\nexec > /dev/ttyS0 2>&1\nok() { echo \"GRAFT-VMTEST PASS: $1\"; }\nbad() { echo \"GRAFT-VMTEST FAIL: $1\"; }\ncheck() { n=\"$1\"; shift; if \"$@\" >/dev/null 2>&1; then ok \"$n\"; else bad \"$n\"; fi; }\ncheck awk-alternative sh -c 'echo x | awk \"{print}\"'\ncheck vi-alternative test -L /usr/bin/vi\ncheck usrmerge-bin test -L /bin\ncheck login-shell test -x /bin/bash\ncheck passwd-uses-shadow sh -c 'grep -q \"^tester:x:\" /etc/passwd'\ncheck modprobe-runtime modprobe -n -v ext4\ncheck messagebus-user getent passwd messagebus\ncheck shadow-group getent group shadow\ncheck tester-password grep -q '^tester:.6.' /etc/shadow\ncheck ld-so-cache test -s /etc/ld.so.cache\ncheck modules-dep sh -c 'test -s /usr/lib/modules/$(uname -r)/modules.dep'\ncheck dbus-active systemctl is-active dbus.service\ncheck timezone sh -c 'readlink /etc/localtime | grep -q Asia/Seoul'\necho GRAFT-VMTEST DONE\nsystemctl poweroff\n",
+  },
+}

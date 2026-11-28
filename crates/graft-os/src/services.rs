@@ -1,3 +1,4 @@
+use crate::fsx;
 use graft::lang::eval::ServiceSpec;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -114,7 +115,7 @@ pub fn install_services_into_rootfs(
 
     let json = serde_json::to_string_pretty(compiled)
         .map_err(|e| format!("serialize services.json: {}", e))?;
-    fs::write(rootfs.join("etc/graft/services.json"), json + "\n")
+    fsx::write(rootfs.join("etc/graft/services.json"), json + "\n")
         .map_err(|e| format!("write services.json: {}", e))?;
 
     // Write startup manifest order for POSIX /init & graft-ctl
@@ -127,7 +128,7 @@ pub fn install_services_into_rootfs(
             svc.restart,
             svc.exec.replace('\'', "'\\''")
         );
-        fs::write(&runner_path, script)
+        fsx::write(&runner_path, script)
             .map_err(|e| format!("write service runner {}: {}", svc.name, e))?;
         let _ = fs::set_permissions(&runner_path, fs::Permissions::from_mode(0o755));
 
@@ -139,7 +140,7 @@ pub fn install_services_into_rootfs(
             svc.description
         ));
     }
-    fs::write(rootfs.join("etc/graft/services.list"), order_txt)
+    fsx::write(rootfs.join("etc/graft/services.list"), order_txt)
         .map_err(|e| format!("write services.list: {}", e))?;
 
     // Install `/usr/local/bin/graft-ctl` so users inside GraftOS can inspect/start/stop/logs services!
@@ -247,7 +248,7 @@ case "$cmd" in
     ;;
 esac
 "#;
-    fs::write(&ctl_path, ctl_script).map_err(|e| format!("write graft-ctl: {}", e))?;
+    fsx::write(&ctl_path, ctl_script).map_err(|e| format!("write graft-ctl: {}", e))?;
     let _ = fs::set_permissions(&ctl_path, fs::Permissions::from_mode(0o755));
     Ok(())
 }

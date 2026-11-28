@@ -1,5 +1,9 @@
 mod cpio;
+mod crypt;
 mod deploy;
+mod fsx;
+mod activate;
+mod kmod;
 mod generations;
 mod image;
 mod iso;
@@ -33,6 +37,15 @@ struct Cli {
 enum Commands {
     /// Statically type-check a system.graft definition (catches ABI domain mismatches before building!)
     Check { file: PathBuf },
+    /// Resolve every environment of a system without downloading packages (dry run):
+    /// prints package counts, download size and any solver errors
+    Plan {
+        file: PathBuf,
+        #[arg(short, long)]
+        target: Option<String>,
+        #[arg(long)]
+        refresh: bool,
+    },
     /// Build a new immutable OS generation (vmlinuz + reproducible initramfs.cpio.gz)
     Build {
         file: PathBuf,
@@ -48,6 +61,9 @@ enum Commands {
         /// Skip downloading the Linux kernel image (useful for fast rootfs/initramfs iteration)
         #[arg(long)]
         skip_kernel: bool,
+        /// Replay the exact packages of a lockfile (e.g. ~/.graft-os/generations/<N>/graft.lock)
+        #[arg(long)]
+        lock: Option<PathBuf>,
     },
     /// Build a new OS generation and atomically switch `current` to it
     Switch {
@@ -60,6 +76,9 @@ enum Commands {
         refresh: bool,
         #[arg(long)]
         skip_kernel: bool,
+        /// Replay the exact packages of a lockfile (e.g. ~/.graft-os/generations/<N>/graft.lock)
+        #[arg(long)]
+        lock: Option<PathBuf>,
     },
     /// List all built OS generations
     Generations,
@@ -67,6 +86,10 @@ enum Commands {
     Rollback {
         /// Optional generation ID to roll back to
         id: Option<u64>,
+        /// Also make the rolled-back generation the systemd-boot default on this ESP
+        /// (requires that generation to have been deployed there)
+        #[arg(long)]
+        esp: Option<PathBuf>,
     },
     /// Show package, kernel, and isolated-app differences between two generations
     Diff { from: u64, to: u64 },
@@ -112,6 +135,13 @@ enum Commands {
         /// Print the systemd-boot entry and plan without modifying disk or /boot
         #[arg(long)]
         dry_run: bool,
+        /// Allow deploying into a non-empty root: files not part of this generation are pruned
+        /// (state dirs /home /var /root /srv /mnt /media and other mountpoints are never touched)
+        #[arg(long)]
+        replace: bool,
+        /// Make this generation the default systemd-boot entry (`default` in loader.conf)
+        #[arg(long)]
+        set_default: bool,
     },
     /// Garbage-collect old GraftOS generations while keeping the active + latest N generations
     Gc {
@@ -151,12 +181,76 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 Err(d) => Err(d.render(&filename, &src)),
             }
         }
+        Commands::Plan {
+            file,
+            target,
+            refresh,
+        } => {
+            let spec = eval_system(&file, target.as_deref())?;
+            let cas = Store::open(Store::default_root())?;
+            let mut envs: Vec<(String, &graft::lang::eval::EnvSpec)> =
+                vec![("rootstock".to_string(), &spec.base)];
+            if let Some(ref fw) = spec.firmware {
+                envs.push(("firmware".to_string(), fw));
+            }
+            for (i, a) in spec.apps.iter().enumerate() {
+                envs.push((
+                    format!("app-{}-{}", i, a.primary_pkg.clone().unwrap_or_default()),
+                    &a.env,
+                ));
+            }
+            for b in &spec.builds {
+                if let Some(ref tc) = b.toolchain {
+                    envs.push((format!("build-tc-{}", b.name), tc));
+                }
+            }
+            let mut indices = std::collections::BTreeMap::new();
+            let mut failed = false;
+            let mut total_bytes = 0u64;
+            for (key, env) in envs {
+                let dkey = env.domain.to_string();
+                if !indices.contains_key(&dkey) {
+                    indices.insert(
+                        dkey.clone(),
+                        graft::registry::load_registry_index(&env.domain, &cas.root, refresh)?,
+                    );
+                }
+                let mut names: Vec<String> = env.packages.iter().map(|p| p.name.clone()).collect();
+                if key == "rootstock" && env.domain.provider == "debian" {
+                    for e in indices[&dkey].essential_packages() {
+                        if !names.contains(&e) {
+                            names.push(e);
+                        }
+                    }
+                }
+                match graft::registry::solver::resolve(&indices[&dkey], &names) {
+                    Ok(g) => {
+                        let bytes: u64 = g.packages.iter().map(|p| p.size).sum();
+                        total_bytes += bytes;
+                        println!(
+                            "  {:<28} {:<22} {:>4} pkgs  {:>8.1} MB",
+                            key,
+                            dkey,
+                            g.packages.len(),
+                            bytes as f64 / 1048576.0
+                        );
+                    }
+                    Err(e) => {
+                        failed = true;
+                        println!("  {:<28} {:<22} ERROR: {}", key, dkey, e);
+                    }
+                }
+            }
+            println!("  total download (upper bound): {:.1} MB", total_bytes as f64 / 1048576.0);
+            Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+        }
         Commands::Build {
             file,
             target,
             init_bin,
             refresh,
             skip_kernel,
+            lock,
         } => {
             let spec = eval_system(&file, target.as_deref())?;
             let cas = Store::open(Store::default_root())?;
@@ -170,6 +264,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     init_bin,
                     refresh,
                     skip_kernel,
+                    lock: load_lock(lock.as_deref())?,
                 },
             )?;
             print_built_summary(&built, false);
@@ -181,6 +276,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             init_bin,
             refresh,
             skip_kernel,
+            lock,
         } => {
             let spec = eval_system(&file, target.as_deref())?;
             let cas = Store::open(Store::default_root())?;
@@ -194,6 +290,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     init_bin,
                     refresh,
                     skip_kernel,
+                    lock: load_lock(lock.as_deref())?,
                 },
             )?;
             gen_store.switch_to(built.manifest.id)?;
@@ -224,10 +321,20 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Rollback { id } => {
+        Commands::Rollback { id, esp } => {
             let gen_store = GenerationStore::open(GenerationStore::default_root())?;
             let new_id = gen_store.rollback(id)?;
             println!("Rolled back current GraftOS generation to #{}.", new_id);
+            if let Some(esp) = esp {
+                deploy::set_default_entry(&esp, new_id)?;
+                println!(
+                    "systemd-boot default -> graft-gen-{}.conf ({}/loader/loader.conf)",
+                    new_id,
+                    esp.display()
+                );
+            } else {
+                println!("(Boot menu default unchanged; pass --esp /boot to also switch the next boot.)");
+            }
             Ok(ExitCode::SUCCESS)
         }
         Commands::Diff { from, to } => {
@@ -347,6 +454,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             esp,
             subvol,
             dry_run,
+            replace,
+            set_default,
         } => {
             let gen_store = GenerationStore::open(GenerationStore::default_root())?;
             let target_id = gen
@@ -360,6 +469,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     esp_dir: esp,
                     subvol,
                     dry_run,
+                    replace,
+                    set_default,
                 },
             )?;
             println!(
@@ -370,6 +481,13 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             );
             println!("  Boot entry  : {}", res.loader_entry_path.display());
             println!("  SUID modes  : {} restored", res.restored_special_modes);
+            println!("  Ownership   : {} path(s) chowned", res.chowned);
+            if res.pruned > 0 {
+                println!("  Pruned      : {} stale path(s) from the previous deployment", res.pruned);
+            }
+            if res.default_set {
+                println!("  Default     : graft-gen-{}.conf is now the boot default", res.gen_id);
+            }
             println!("--- systemd-boot entry ---\n{}", res.loader_entry_content);
             Ok(ExitCode::SUCCESS)
         }
@@ -388,6 +506,13 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+fn load_lock(path: Option<&Path>) -> Result<Option<graft::store::lockfile::Lockfile>, String> {
+    match path {
+        Some(p) => Ok(Some(graft::store::lockfile::Lockfile::load(p)?)),
+        None => Ok(None),
     }
 }
 

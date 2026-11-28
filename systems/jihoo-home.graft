@@ -8,7 +8,7 @@
 --   graft home rollback
 
 import arch     from registry.arch { release = "latest", arch = "x86_64" }
-import shadyMcp from "../../gloaming-dusk/shady-mcp/graft.graft"
+import shadyMcp from "../../../gloaming-dusk/shady-mcp/graft.graft"
 
 let default = home {
   username = "jihoo",

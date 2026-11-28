@@ -41,6 +41,15 @@ pub struct GenerationManifest {
     pub root_fs_type: Option<String>,
     #[serde(default)]
     pub special_modes: BTreeMap<String, u32>,
+    /// Non-root ownership recorded from package archives (`path -> (uid, gid)`)
+    #[serde(default)]
+    pub owners: BTreeMap<String, (u64, u64)>,
+    /// `update-alternatives` links applied at build time (`name -> path`)
+    #[serde(default)]
+    pub alternatives: Vec<String>,
+    /// Whether postinst-equivalent activation ran at build time (else at first boot)
+    #[serde(default)]
+    pub build_time_activation: bool,
     pub declarative_files: Vec<String>,
 }
 

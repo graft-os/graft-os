@@ -14,7 +14,11 @@
 - **Pure-Rust Bootable UEFI ISO (`graft-os iso`)**: Builds spec-compliant **ISO9660 + El Torito (`0xEF`) + FAT32 ESP (`efiboot.img`)** without `xorriso` or `grub-mkrescue`:
   - `--bootloader grub` *(default)*: Siphons Debian Trixie's monolithic UEFI GRUB (`grub-efi-amd64-bin`) and generates a **multi-generation GRUB boot menu**!
   - `--bootloader efi-stub`: Direct Linux UEFI Stub boot (`vmlinuz` as `/EFI/BOOT/BOOTX64.EFI` + `startup.nsh`).
-- **Atomic OS Generations**: `graft-os switch`, `graft-os generations`, `graft-os diff`, and `graft-os rollback`.
+- **Atomic OS Generations**: `graft-os switch`, `graft-os generations`, `graft-os diff`, and `graft-os rollback [--esp /boot]` (also switches the systemd-boot default).
+- **Build-time activation (no dpkg)**: every package's `postinst` is replayed in a throwaway `bwrap` overlay to harvest `update-alternatives` (`vi`, `awk`, `editor`, ...); `depmod`, `ldconfig`, `locale-gen`, `systemd-sysusers`, GSettings/icon/font/MIME caches and CA bundles run in a second overlay whose result is merged into the generation. Debian `Essential: yes` packages are always part of a Debian Rootstock.
+- **Accounts**: Debian `base-passwd` master files + collision-free service accounts; `password_hash` (enforced) or `initial_password` (hashed at build time with SHA-512 crypt, only applied while no password exists on the target).
+- **Small Stage-1 initrd**: only the requested modules + their `modules.dep`/softdep closure (decompressed for busybox `modprobe`).
+- **Reproducible rebuilds**: `graft-os switch --lock ~/.graft-os/generations/<N>/graft.lock` replays exactly that generation's packages; `graft-os plan` resolves everything without downloading.
 
 ---
 
@@ -36,11 +40,26 @@ cargo run -p graft-os -- diff 1 2
 cargo run -p graft-os -- iso --bootloader grub -o graftos-grub.iso
 cargo run -p graft-os -- iso --bootloader efi-stub -o graftos-efistub.iso
 
+# 4b. Dry-run: resolve every environment (solver errors, download size) without fetching
+cargo run -p graft-os -- plan systems/jihoo-nixos.graft
+
+# 4c. Deploy into a fresh Btrfs subvolume (as root) and make it the boot default
+#     (--replace updates a non-empty root in place; /home, /var and machine state are kept)
+sudo ./target/debug/graft-os deploy --root /mnt/@graft-gen-1 --esp /boot --subvol @graft-gen-1 --set-default
+
+# 4d. VM smoke test: systemd disk rootfs through the Stage-1 initrd in QEMU
+nix shell nixpkgs#qemu_kvm nixpkgs#e2fsprogs -c tests/vm-test.sh
+
 # 5. Boot directly in QEMU (kernel+initrd)
 nix-shell -p qemu --run "$(cargo run -p graft-os -- qemu --dry-run)"
 ```
 
 ---
+
+## Development
+
+`Cargo.toml` patches the `graft` git dependency to the sibling checkout `../graft`. Remove the
+`[patch]` section to build against the GitHub revision once graft's changes are pushed.
 
 ## License
 

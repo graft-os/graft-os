@@ -1,3 +1,4 @@
+use crate::fsx;
 use crate::services::CompiledService;
 use graft::lang::eval::{LocaleSpec, SystemSpec, UserSpec};
 use std::collections::BTreeMap;
@@ -59,7 +60,7 @@ fn write_fstab(rootfs: &Path, spec: &SystemSpec) -> Result<(), String> {
         out.push_str(&format!("{}\tnone\tswap\tsw\t0\t0\n", sw));
     }
     fs::create_dir_all(rootfs.join("etc")).map_err(|e| format!("mkdir /etc: {}", e))?;
-    fs::write(rootfs.join("etc/fstab"), out).map_err(|e| format!("write /etc/fstab: {}", e))?;
+    fsx::write(rootfs.join("etc/fstab"), out).map_err(|e| format!("write /etc/fstab: {}", e))?;
     Ok(())
 }
 
@@ -68,7 +69,7 @@ fn write_timezone(rootfs: &Path, timezone: Option<&str>) -> Result<(), String> {
         return Ok(());
     };
     fs::create_dir_all(rootfs.join("etc")).map_err(|e| format!("mkdir /etc: {}", e))?;
-    fs::write(rootfs.join("etc/timezone"), format!("{}\n", tz))
+    fsx::write(rootfs.join("etc/timezone"), format!("{}\n", tz))
         .map_err(|e| format!("write /etc/timezone: {}", e))?;
     let localtime = rootfs.join("etc/localtime");
     if localtime.symlink_metadata().is_ok() {
@@ -88,15 +89,15 @@ fn write_locale_config(rootfs: &Path, loc: &LocaleSpec) -> Result<(), String> {
             locales_to_gen.push(v.clone());
         }
     }
-    fs::write(rootfs.join("etc/locale.conf"), &conf)
+    fsx::write(rootfs.join("etc/locale.conf"), &conf)
         .map_err(|e| format!("write /etc/locale.conf: {}", e))?;
-    fs::write(rootfs.join("etc/default/locale"), &conf).ok();
+    fsx::write(rootfs.join("etc/default/locale"), &conf).ok();
 
     let mut gen = String::from("# Generated declaratively by GraftOS\n");
     for l in &locales_to_gen {
         gen.push_str(&format!("{} UTF-8\n", l));
     }
-    fs::write(rootfs.join("etc/locale.gen"), gen)
+    fsx::write(rootfs.join("etc/locale.gen"), gen)
         .map_err(|e| format!("write /etc/locale.gen: {}", e))?;
     Ok(())
 }
@@ -112,7 +113,7 @@ fn write_modules_load(rootfs: &Path, boot_mods: &[String]) -> Result<(), String>
         content.push_str(m);
         content.push('\n');
     }
-    fs::write(dir.join("graft.conf"), content)
+    fsx::write(dir.join("graft.conf"), content)
         .map_err(|e| format!("write modules-load.d/graft.conf: {}", e))?;
     Ok(())
 }
@@ -127,9 +128,85 @@ fn write_environment_d(rootfs: &Path, vars: &BTreeMap<String, String>) -> Result
     for (k, v) in vars {
         out.push_str(&format!("{}={}\n", k, v));
     }
-    fs::write(dir.join("50-graft.conf"), out)
+    fsx::write(dir.join("50-graft.conf"), out)
         .map_err(|e| format!("write environment.d/50-graft.conf: {}", e))?;
     Ok(())
+}
+
+/// Debian static accounts (`base-passwd`), used when the rootfs doesn't ship the master files.
+const FALLBACK_PASSWD: &[&str] = &[
+    "root:x:0:0:root:/root:/bin/bash",
+    "daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin",
+    "bin:x:2:2:bin:/bin:/usr/sbin/nologin",
+    "sys:x:3:3:sys:/dev:/usr/sbin/nologin",
+    "sync:x:4:65534:sync:/bin:/bin/sync",
+    "lp:x:7:7:lp:/var/spool/lpd:/usr/sbin/nologin",
+    "mail:x:8:8:mail:/var/mail:/usr/sbin/nologin",
+    "www-data:x:33:33:www-data:/var/www:/usr/sbin/nologin",
+    "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin",
+];
+const FALLBACK_GROUP: &[&str] = &[
+    "root:x:0:", "daemon:x:1:", "bin:x:2:", "sys:x:3:", "adm:x:4:", "tty:x:5:", "disk:x:6:",
+    "lp:x:7:", "mail:x:8:", "kmem:x:15:", "dialout:x:20:", "cdrom:x:24:", "floppy:x:25:",
+    "tape:x:26:", "sudo:x:27:", "audio:x:29:", "www-data:x:33:", "shadow:x:42:", "utmp:x:43:",
+    "video:x:44:", "plugdev:x:46:", "staff:x:50:", "users:x:100:", "nogroup:x:65534:",
+];
+
+/// Service accounts whose Debian packages create them from `postinst` (adduser) rather than
+/// `sysusers.d`; anything else is created at build time by `systemd-sysusers`.
+const SERVICE_USERS: &[(&str, &str, &str, &str)] = &[
+    // name, gecos, home, shell
+    ("messagebus", "System Message Bus", "/nonexistent", "/usr/sbin/nologin"),
+    ("polkitd", "polkit", "/nonexistent", "/usr/sbin/nologin"),
+    ("rtkit", "RealtimeKit", "/proc", "/usr/sbin/nologin"),
+    ("Debian-gdm", "Gnome Display Manager", "/var/lib/gdm3", "/bin/false"),
+    ("colord", "colord colour management daemon", "/var/lib/colord", "/usr/sbin/nologin"),
+    ("avahi", "Avahi mDNS daemon", "/run/avahi-daemon", "/usr/sbin/nologin"),
+    ("geoclue", "Geoclue service", "/var/lib/geoclue", "/usr/sbin/nologin"),
+    ("saned", "SANE daemon", "/var/lib/saned", "/usr/sbin/nologin"),
+    ("cups-pk-helper", "user for cups-pk-helper service", "/nonexistent", "/usr/sbin/nologin"),
+    ("_apt", "", "/nonexistent", "/usr/sbin/nologin"),
+];
+const SYSTEM_GROUPS: &[&str] = &[
+    "wheel", "input", "render", "kvm", "netdev", "lpadmin", "sgx", "bluetooth", "scanner",
+    "pipewire",
+];
+
+struct Table {
+    rows: Vec<Vec<String>>,
+}
+
+impl Table {
+    fn parse(text: &str) -> Self {
+        Self {
+            rows: text
+                .lines()
+                .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+                .map(|l| l.split(':').map(str::to_string).collect())
+                .collect(),
+        }
+    }
+    fn has(&self, name: &str) -> bool {
+        self.rows.iter().any(|r| r[0] == name)
+    }
+    fn id_taken(&self, id: u32) -> bool {
+        self.rows.iter().any(|r| r.get(2).and_then(|v| v.parse::<u32>().ok()) == Some(id))
+    }
+    fn id_of(&self, name: &str) -> Option<u32> {
+        self.rows.iter().find(|r| r[0] == name).and_then(|r| r.get(2)?.parse().ok())
+    }
+    /// Highest free id in Debian's dynamic system range (999 downward, like adduser --system).
+    fn free_system_id(&self, other: &Table) -> u32 {
+        (100..1000u32)
+            .rev()
+            .find(|id| !self.id_taken(*id) && !other.id_taken(*id))
+            .unwrap_or(999)
+    }
+    fn render(&self) -> String {
+        let mut rows = self.rows.clone();
+        rows.sort_by_key(|r| r.get(2).and_then(|v| v.parse::<u32>().ok()).unwrap_or(u32::MAX));
+        rows.iter().map(|r| r.join(":")).collect::<Vec<_>>().join("\n") + "\n"
+    }
 }
 
 fn write_users_and_groups(rootfs: &Path, users: &BTreeMap<String, UserSpec>) -> Result<(), String> {
@@ -139,84 +216,129 @@ fn write_users_and_groups(rootfs: &Path, users: &BTreeMap<String, UserSpec>) -> 
     fs::create_dir_all(rootfs.join("etc/sudoers.d"))
         .map_err(|e| format!("mkdir sudoers.d: {}", e))?;
 
-    // Baseline Linux + Debian system accounts required by systemd, dbus, gdm, pipewire, cups
-    let mut passwd_lines = vec![
-        "root:x:0:0:root:/root:/bin/bash".to_string(),
-        "daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin".to_string(),
-        "bin:x:2:2:bin:/bin:/usr/sbin/nologin".to_string(),
-        "sys:x:3:3:sys:/dev:/usr/sbin/nologin".to_string(),
-        "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin".to_string(),
-        "messagebus:x:100:101:D-Bus:/nonexistent:/usr/sbin/nologin".to_string(),
-        "systemd-network:x:101:102:systemd Network Management:/:/usr/sbin/nologin".to_string(),
-        "systemd-resolve:x:102:103:systemd Resolver:/:/usr/sbin/nologin".to_string(),
-        "systemd-timesync:x:103:104:systemd Time Synchronization:/:/usr/sbin/nologin".to_string(),
-        "polkitd:x:104:105:polkit:/:/usr/sbin/nologin".to_string(),
-        "rtkit:x:105:106:RealtimeKit:/proc:/usr/sbin/nologin".to_string(),
-        "Debian-gdm:x:106:107:Gnome Display Manager:/var/lib/gdm3:/bin/false".to_string(),
-        "lp:x:7:7:lp:/var/spool/lpd:/usr/sbin/nologin".to_string(),
-        "_apt:x:107:65534::/nonexistent:/usr/sbin/nologin".to_string(),
-    ];
-
-    let mut shadow_lines = vec![
-        "root:*:19900:0:99999:7:::".to_string(),
-        "nobody:*:19900:0:99999:7:::".to_string(),
-        "messagebus:*:19900:0:99999:7:::".to_string(),
-        "polkitd:*:19900:0:99999:7:::".to_string(),
-        "rtkit:*:19900:0:99999:7:::".to_string(),
-        "Debian-gdm:*:19900:0:99999:7:::".to_string(),
-    ];
-
-    let mut group_members: BTreeMap<String, (u32, Vec<String>)> = BTreeMap::new();
-    for (gname, gid) in [
-        ("root", 0u32),
-        ("daemon", 1),
-        ("bin", 2),
-        ("sys", 3),
-        ("tty", 5),
-        ("disk", 6),
-        ("lp", 7),
-        ("wheel", 10),
-        ("sudo", 27),
-        ("audio", 29),
-        ("video", 44),
-        ("plugdev", 46),
-        ("users", 100),
-        ("messagebus", 101),
-        ("systemd-network", 102),
-        ("systemd-resolve", 103),
-        ("systemd-timesync", 104),
-        ("polkitd", 105),
-        ("rtkit", 106),
-        ("Debian-gdm", 107),
-        ("input", 108),
-        ("render", 109),
-        ("kvm", 110),
-        ("netdev", 111),
-        ("networkmanager", 112),
-        ("lpadmin", 113),
-        ("nogroup", 65534),
-    ] {
-        group_members.insert(gname.to_string(), (gid, Vec::new()));
+    // 1. Debian's static accounts are the source of truth (`base-passwd` master files)
+    let master_dir = rootfs.join("usr/share/base-passwd");
+    let mut passwd = match fs::read_to_string(master_dir.join("passwd.master")) {
+        Ok(t) => Table::parse(&t),
+        Err(_) => Table::parse(&FALLBACK_PASSWD.join("\n")),
+    };
+    let mut group = match fs::read_to_string(master_dir.join("group.master")) {
+        Ok(t) => Table::parse(&t),
+        Err(_) => Table::parse(&FALLBACK_GROUP.join("\n")),
+    };
+    for g in FALLBACK_GROUP {
+        let name = g.split(':').next().unwrap_or("");
+        if !group.has(name) {
+            let gid: u32 = g.split(':').nth(2).and_then(|v| v.parse().ok()).unwrap_or(0);
+            let gid = if group.id_taken(gid) { group.free_system_id(&Table { rows: vec![] }) } else { gid };
+            group.rows.push(vec![name.into(), "x".into(), gid.to_string(), String::new()]);
+        }
     }
 
+    // base-passwd master files use `*` in the password field; on a live system that field must be
+    // `x` so that /etc/shadow (and /etc/gshadow) are consulted.
+    for row in passwd.rows.iter_mut().chain(group.rows.iter_mut()) {
+        if row.len() > 1 {
+            row[1] = "x".to_string();
+        }
+    }
+
+    // 2. Service accounts created by maintainer scripts (dynamic system ids, no collisions)
+    for (name, gecos, home, shell) in SERVICE_USERS {
+        if passwd.has(name) {
+            continue;
+        }
+        let gid = match group.id_of(name) {
+            Some(g) => g,
+            None => {
+                let g = group.free_system_id(&passwd);
+                group.rows.push(vec![name.to_string(), "x".into(), g.to_string(), String::new()]);
+                g
+            }
+        };
+        let uid = if passwd.id_taken(gid) { passwd.free_system_id(&group) } else { gid };
+        passwd.rows.push(vec![
+            name.to_string(),
+            "x".into(),
+            uid.to_string(),
+            gid.to_string(),
+            gecos.to_string(),
+            home.to_string(),
+            shell.to_string(),
+        ]);
+    }
+    for g in SYSTEM_GROUPS {
+        if !group.has(g) {
+            let gid = group.free_system_id(&passwd);
+            group.rows.push(vec![g.to_string(), "x".into(), gid.to_string(), String::new()]);
+        }
+    }
+
+    // 3. Declared users
+    let mut shadow: BTreeMap<String, String> = BTreeMap::new();
+    let mut initial_pw_users: Vec<String> = Vec::new();
+    let users_gid = group.id_of("users").unwrap_or(100);
     let mut next_uid = 1000u32;
-    let mut next_custom_gid = 2000u32;
+    let mut members: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for (uname, u) in users {
+        let hash = if let Some(h) = &u.password_hash {
+            h.clone()
+        } else if let Some(pw) = &u.initial_password {
+            initial_pw_users.push(uname.clone());
+            crate::crypt::sha512_crypt(pw, &crate::crypt::deterministic_salt(uname, pw))
+        } else {
+            if u.is_normal_user || uname == "root" {
+                eprintln!(
+                    "    [warn] user '{}' has no `password_hash`/`initial_password`: the account is locked \
+                     (an existing hash is kept on `deploy`, otherwise login is impossible)",
+                    uname
+                );
+            }
+            "!".to_string()
+        };
+        if uname == "root" {
+            shadow.insert("root".into(), hash);
+            if let Some(row) = passwd.rows.iter_mut().find(|r| r[0] == "root") {
+                if u.shell != "/bin/bash" || row.len() < 7 {
+                    row.resize(7, String::new());
+                    row[6] = u.shell.clone();
+                }
+            }
+            continue;
+        }
         let uid = u.uid.unwrap_or_else(|| {
-            let v = next_uid;
-            next_uid += 1;
-            v
+            while passwd.id_taken(next_uid) {
+                next_uid += 1;
+            }
+            next_uid
         });
-        let gid = if u.is_normal_user { 100 } else { uid }; // `users` group (gid 100, NixOS-compatible!)
-        passwd_lines.push(format!(
-            "{}:x:{}:{}:{}:{}:{}",
-            uname, uid, gid, u.description, u.home, u.shell
-        ));
-        let pw = u.password_hash.as_deref().unwrap_or("!");
-        shadow_lines.push(format!("{}:{}:19900:0:99999:7:::", uname, pw));
+        if passwd.id_taken(uid) && !passwd.has(uname) {
+            return Err(format!("users.{}: uid {} is already used by another account", uname, uid));
+        }
+        let gid = if u.is_normal_user {
+            users_gid // `users` group (gid 100, NixOS-compatible!)
+        } else {
+            match group.id_of(uname) {
+                Some(g) => g,
+                None => {
+                    group.rows.push(vec![uname.clone(), "x".into(), uid.to_string(), String::new()]);
+                    uid
+                }
+            }
+        };
+        passwd.rows.retain(|r| r[0] != *uname);
+        passwd.rows.push(vec![
+            uname.clone(),
+            "x".into(),
+            uid.to_string(),
+            gid.to_string(),
+            u.description.clone(),
+            u.home.clone(),
+            u.shell.clone(),
+        ]);
+        shadow.insert(uname.clone(), hash);
 
-        // Add user to declared groups + standard desktop hardware groups for normal users
         let mut all_groups = u.groups.clone();
         if u.is_normal_user {
             for default_g in ["video", "render", "audio", "input", "kvm"] {
@@ -234,44 +356,69 @@ fn write_users_and_groups(rootfs: &Path, users: &BTreeMap<String, UserSpec>) -> 
                 all_groups.push("netdev".to_string());
             }
         }
-
         for g in all_groups {
-            let entry = group_members.entry(g).or_insert_with(|| {
-                let assigned = next_custom_gid;
-                next_custom_gid += 1;
-                (assigned, Vec::new())
-            });
-            if !entry.1.contains(uname) {
-                entry.1.push(uname.clone());
+            if !group.has(&g) {
+                let gid = group.free_system_id(&passwd);
+                group.rows.push(vec![g.clone(), "x".into(), gid.to_string(), String::new()]);
+            }
+            let m = members.entry(g).or_default();
+            if !m.contains(uname) {
+                m.push(uname.clone());
             }
         }
-
         let _ = fs::create_dir_all(rootfs.join(u.home.trim_start_matches('/')));
     }
-
-    let mut group_vec: Vec<(u32, String, Vec<String>)> = group_members
-        .into_iter()
-        .map(|(name, (gid, members))| (gid, name, members))
-        .collect();
-    group_vec.sort_by_key(|(gid, _, _)| *gid);
-
-    let mut group_lines = Vec::new();
-    for (gid, name, members) in group_vec {
-        group_lines.push(format!("{}:x:{}:{}", name, gid, members.join(",")));
+    for row in group.rows.iter_mut() {
+        if let Some(m) = members.get(&row[0]) {
+            row.resize(4, String::new());
+            let mut all: Vec<String> =
+                row[3].split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
+            for x in m {
+                if !all.contains(x) {
+                    all.push(x.clone());
+                }
+            }
+            row[3] = all.join(",");
+        }
     }
 
-    fs::write(rootfs.join("etc/passwd"), passwd_lines.join("\n") + "\n")
+    let shadow_text: String = passwd
+        .rows
+        .iter()
+        .map(|r| {
+            let h = shadow.get(&r[0]).cloned().unwrap_or_else(|| "*".to_string());
+            format!("{}:{}:19900:0:99999:7:::", r[0], h)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let gshadow_text: String = group
+        .rows
+        .iter()
+        .map(|r| format!("{}:*::{}", r[0], r.get(3).cloned().unwrap_or_default()))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+
+    fsx::write(rootfs.join("etc/passwd"), passwd.render())
         .map_err(|e| format!("write /etc/passwd: {}", e))?;
-    fs::write(rootfs.join("etc/group"), group_lines.join("\n") + "\n")
+    fsx::write(rootfs.join("etc/group"), group.render())
         .map_err(|e| format!("write /etc/group: {}", e))?;
-    let shadow_path = rootfs.join("etc/shadow");
-    fs::write(&shadow_path, shadow_lines.join("\n") + "\n")
-        .map_err(|e| format!("write /etc/shadow: {}", e))?;
-    let _ = fs::set_permissions(&shadow_path, fs::Permissions::from_mode(0o640));
+    for (f, text) in [("etc/shadow", shadow_text), ("etc/gshadow", gshadow_text)] {
+        let path = rootfs.join(f);
+        fsx::write(&path, text).map_err(|e| format!("write /{}: {}", f, e))?;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o640));
+    }
+    // Users whose password is only an *initial* one: `deploy` keeps any hash already set.
+    fsx::write(
+        rootfs.join("etc/graft/initial-password-users"),
+        initial_pw_users.join("\n") + if initial_pw_users.is_empty() { "" } else { "\n" },
+    )
+    .map_err(|e| format!("write initial-password-users: {}", e))?;
 
     // Allow `wheel` and `sudo` groups to run sudo (just like NixOS)
     let sudoers_path = rootfs.join("etc/sudoers.d/10-graft-wheel");
-    fs::write(
+    fsx::write(
         &sudoers_path,
         "# Managed declaratively by GraftOS\n%wheel ALL=(ALL:ALL) ALL\n%sudo ALL=(ALL:ALL) ALL\n",
     )
@@ -353,7 +500,7 @@ echo "[graft-activate] Activation complete for Generation #{gen_id}."
     );
 
     let act_path = sbin.join("graft-activate");
-    fs::write(&act_path, script).map_err(|e| format!("write graft-activate: {}", e))?;
+    fsx::write(&act_path, script).map_err(|e| format!("write graft-activate: {}", e))?;
     let _ = fs::set_permissions(&act_path, fs::Permissions::from_mode(0o755));
     Ok(())
 }
@@ -403,7 +550,7 @@ RemainAfterExit=yes
 [Install]
 WantedBy=sysinit.target
 ";
-    fs::write(sys_units.join("graft-activate.service"), act_unit)
+    fsx::write(sys_units.join("graft-activate.service"), act_unit)
         .map_err(|e| format!("write graft-activate.service: {}", e))?;
     let _ = symlink(
         "/etc/systemd/system/graft-activate.service",
@@ -446,7 +593,7 @@ WantedBy=sysinit.target
             svc.exec.replace('\'', "'\\''"),
             svc.restart
         );
-        fs::write(sys_units.join(&unit_name), unit_content)
+        fsx::write(sys_units.join(&unit_name), unit_content)
             .map_err(|e| format!("write {}: {}", unit_name, e))?;
         if svc.enabled {
             let link = multi_wants.join(&unit_name);
@@ -544,7 +691,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("graft-systemd-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("usr/lib/systemd/system")).unwrap();
-        fs::write(tmp.join("usr/lib/systemd/system/gdm3.service"), "[Unit]\n").unwrap();
+        fsx::write(tmp.join("usr/lib/systemd/system/gdm3.service"), "[Unit]\n").unwrap();
 
         let mut filesystems = BTreeMap::new();
         filesystems.insert(
@@ -566,6 +713,7 @@ mod tests {
                 shell: "/bin/bash".into(),
                 groups: vec!["wheel".into(), "networkmanager".into()],
                 password_hash: None,
+                initial_password: Some("changeme".into()),
                 is_normal_user: true,
             },
         );
@@ -622,7 +770,19 @@ mod tests {
         assert!(passwd.contains("jihoo:x:1000:100:jihoo:/home/jihoo:/bin/bash"));
 
         let group = fs::read_to_string(tmp.join("etc/group")).unwrap();
-        assert!(group.contains("wheel:x:10:jihoo"));
+        assert!(group
+            .lines()
+            .any(|l| l.starts_with("wheel:x:") && l.ends_with(":jihoo")));
+        assert!(group.contains("shadow:x:42:"));
+        let shadow = fs::read_to_string(tmp.join("etc/shadow")).unwrap();
+        assert!(shadow.lines().any(|l| l.starts_with("jihoo:$6$")), "{}", shadow);
+        assert!(shadow.lines().any(|l| l.starts_with("root:!:") || l.starts_with("root:*:")));
+        // no duplicate gids
+        let mut gids: Vec<&str> = group.lines().map(|l| l.split(':').nth(2).unwrap()).collect();
+        let n = gids.len();
+        gids.sort();
+        gids.dedup();
+        assert_eq!(gids.len(), n, "{}", group);
         assert!(group.contains("sudo:x:27:jihoo"));
 
         assert_eq!(

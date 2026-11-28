@@ -22,10 +22,22 @@ pub fn pack_dir_to_initramfs_gz(root: &Path, out_path: &Path) -> Result<usize, S
 /// Same as `pack_dir_to_initramfs_gz`, additionally applying recorded special permission bits
 /// (`0o7777`: setuid/setgid/sticky) from `special_modes` so SUID binaries remain functional even
 /// when built completely rootless.
+#[allow(dead_code)]
 pub fn pack_dir_to_initramfs_gz_with_modes(
     root: &Path,
     out_path: &Path,
     special_modes: &BTreeMap<String, u32>,
+) -> Result<usize, String> {
+    pack_dir_to_initramfs_gz_with_meta(root, out_path, special_modes, &BTreeMap::new())
+}
+
+/// Like `pack_dir_to_initramfs_gz_with_modes`, also applying recorded package ownership
+/// (`uid`, `gid`) so files the distro ships as non-root (e.g. `root:shadow /etc/shadow`) keep it.
+pub fn pack_dir_to_initramfs_gz_with_meta(
+    root: &Path,
+    out_path: &Path,
+    special_modes: &BTreeMap<String, u32>,
+    owners: &BTreeMap<String, (u64, u64)>,
 ) -> Result<usize, String> {
     let mut entries = Vec::new();
     collect_sorted(root, root, &mut entries)?;
@@ -43,23 +55,27 @@ pub fn pack_dir_to_initramfs_gz_with_modes(
             .map_err(|e| format!("lstat {}: {}", full.display(), e))?;
         let ft = meta.file_type();
         let override_mode = special_modes.get(&rel).copied();
+        let (uid, gid) = owners
+            .get(&rel)
+            .map(|(u, g)| (*u as u32, *g as u32))
+            .unwrap_or((0, 0));
 
         if ft.is_dir() {
             let perm = override_mode.unwrap_or_else(|| meta.permissions().mode() & 0o7777);
             let mode = S_IFDIR | perm;
-            write_newc_entry(&mut gz, ino, mode, 2, &rel, &[])?;
+            write_newc_entry(&mut gz, ino, mode, uid, gid, 2, &rel, &[])?;
         } else if ft.is_symlink() {
             let target = fs::read_link(&full)
                 .map_err(|e| format!("read_link {}: {}", full.display(), e))?;
             let payload = target.to_string_lossy().as_bytes().to_vec();
             let mode = S_IFLNK | 0o777;
-            write_newc_entry(&mut gz, ino, mode, 1, &rel, &payload)?;
+            write_newc_entry(&mut gz, ino, mode, uid, gid, 1, &rel, &payload)?;
         } else if ft.is_file() {
             let payload = fs::read(&full)
                 .map_err(|e| format!("read {}: {}", full.display(), e))?;
             let perm = override_mode.unwrap_or_else(|| meta.permissions().mode() & 0o7777);
             let mode = S_IFREG | perm;
-            write_newc_entry(&mut gz, ino, mode, 1, &rel, &payload)?;
+            write_newc_entry(&mut gz, ino, mode, uid, gid, 1, &rel, &payload)?;
         } else {
             continue;
         }
@@ -68,7 +84,7 @@ pub fn pack_dir_to_initramfs_gz_with_modes(
     }
 
     // End-of-archive TRAILER!!! record
-    write_newc_entry(&mut gz, 0, 0, 1, "TRAILER!!!", &[])?;
+    write_newc_entry(&mut gz, 0, 0, 0, 0, 1, "TRAILER!!!", &[])?;
 
     gz.finish()
         .map_err(|e| format!("failed finalizing gzip stream: {}", e))?;
@@ -92,7 +108,7 @@ fn collect_sorted(
             .unwrap_or(&path)
             .to_string_lossy()
             .to_string();
-        if rel.is_empty() || rel == ".graft-complete" {
+        if rel.is_empty() || rel == ".graft-complete" || rel.ends_with("/.graft-complete") {
             continue;
         }
         let meta = fs::symlink_metadata(&path)
@@ -110,6 +126,8 @@ fn write_newc_entry<W: Write>(
     w: &mut W,
     ino: u32,
     mode: u32,
+    uid: u32,
+    gid: u32,
     nlink: u32,
     name: &str,
     data: &[u8],
@@ -124,8 +142,8 @@ fn write_newc_entry<W: Write>(
         std::str::from_utf8(CPIO_NEWC_MAGIC).unwrap(),
         ino,
         mode,
-        0u32,     // uid = root
-        0u32,     // gid = root
+        uid,
+        gid,
         nlink,
         0u32,     // deterministic mtime = 0
         filesize,

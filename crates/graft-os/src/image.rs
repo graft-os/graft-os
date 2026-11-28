@@ -1,4 +1,7 @@
+use crate::fsx;
+use crate::activate;
 use crate::cpio;
+use crate::kmod;
 use crate::generations::{
     now_unix, save_manifest, GenerationManifest, GenerationStore, IsolatedAppRecord,
 };
@@ -19,6 +22,39 @@ pub struct BuildSystemOptions {
     pub init_bin: Option<PathBuf>,
     pub refresh: bool,
     pub skip_kernel: bool,
+    /// Replay exactly the packages recorded in this lockfile (e.g. a previous generation's
+    /// `graft.lock`) instead of resolving against the live registry index.
+    pub lock: Option<Lockfile>,
+}
+
+/// Per-build bookkeeping shared by every environment that lands in the rootfs.
+#[derive(Default)]
+struct RootfsMeta {
+    special_modes: BTreeMap<String, u32>,
+    owners: BTreeMap<String, (u64, u64)>,
+    scripts: Vec<activate::MaintScript>,
+}
+
+impl RootfsMeta {
+    fn absorb(&mut self, cas: &Store, env: &LockedEnv, prefix: &str, with_scripts: bool) {
+        for lp in &env.packages {
+            for (k, v) in cas.load_package_special_modes(&lp.sha256) {
+                self.special_modes.insert(format!("{}{}", prefix, k), v);
+            }
+            for (k, v) in cas.load_package_owners(&lp.sha256) {
+                self.owners.insert(format!("{}{}", prefix, k), v);
+            }
+            if with_scripts {
+                let pi = cas.package_meta_dir(&lp.sha256).join("postinst");
+                if pi.exists() {
+                    self.scripts.push(activate::MaintScript {
+                        package: lp.name.clone(),
+                        postinst: pi,
+                    });
+                }
+            }
+        }
+    }
 }
 
 pub struct BuiltGeneration {
@@ -52,18 +88,16 @@ pub fn build_system_generation(
     fs::create_dir_all(&stage_rootfs).map_err(|e| format!("mkdir stage rootfs: {}", e))?;
 
     let mut lockfile = Lockfile::new();
-    let mut special_modes: BTreeMap<String, u32> = BTreeMap::new();
+    let mut meta = RootfsMeta::default();
+    let mut resolver = EnvResolver::new(cas, opts);
 
     // 1. Siphon Rootstock base environment (+ optional firmware)
     eprintln!(
         "==> [1/6] Resolving Rootstock base ({})...",
         spec.base.domain
     );
-    let base_index = registry::load_registry_index(&spec.base.domain, &cas.root, opts.refresh)?;
-    let base_locked = resolve_and_fetch_env_with_index(&spec.base, &base_index, cas)?;
-    for lp in &base_locked.packages {
-        special_modes.extend(cas.load_package_special_modes(&lp.sha256));
-    }
+    let base_locked = resolver.env_full("rootstock", &spec.base, true)?;
+    meta.absorb(cas, &base_locked, "", true);
     lockfile
         .environments
         .insert("rootstock".to_string(), base_locked.clone());
@@ -78,15 +112,8 @@ pub fn build_system_generation(
             fw_env.domain,
             fw_env.packages.len()
         );
-        let fw_index = if fw_env.domain == spec.base.domain {
-            base_index.clone()
-        } else {
-            registry::load_registry_index(&fw_env.domain, &cas.root, opts.refresh)?
-        };
-        let fw_locked = resolve_and_fetch_env_with_index(fw_env, &fw_index, cas)?;
-        for lp in &fw_locked.packages {
-            special_modes.extend(cas.load_package_special_modes(&lp.sha256));
-        }
+        let fw_locked = resolver.env("firmware", fw_env)?;
+        meta.absorb(cas, &fw_locked, "", true);
         let (_, fw_rootfs) = cas.materialize_fhs_env(&fw_locked.domain, &fw_locked.packages)?;
         copy_rootfs_into_staging(&fw_rootfs, &stage_rootfs)?;
         lockfile.environments.insert("firmware".to_string(), fw_locked);
@@ -107,13 +134,7 @@ pub fn build_system_generation(
                 "==> [2/6] Resolving kernel {} ({})...",
                 kref.name, kref.domain
             );
-            let k_index = if kref.domain == spec.base.domain {
-                base_index
-            } else {
-                registry::load_registry_index(&kref.domain, &cas.root, opts.refresh)?
-            };
-            let kmeta = resolve_kernel_meta(&k_index, kref)?;
-            let klocked = cas.fetch_and_store_package(&kmeta, None)?;
+            let (kmeta, klocked) = resolver.kernel(kref)?;
             let kdir = cas.package_dir(&klocked.sha256);
 
             let vmlinuz_src = find_vmlinuz(&kdir).ok_or_else(|| {
@@ -164,28 +185,35 @@ pub fn build_system_generation(
     );
     let mut app_records = Vec::new();
     for (idx, app) in spec.apps.iter().enumerate() {
-        let app_index = registry::load_registry_index(&app.env.domain, &cas.root, opts.refresh)?;
-        let app_locked = resolve_and_fetch_env_with_index(&app.env, &app_index, cas)?;
-        let (app_hash, app_rootfs) =
-            cas.materialize_fhs_env(&app_locked.domain, &app_locked.packages)?;
-
         let primary = app
             .primary_pkg
             .clone()
             .unwrap_or_else(|| format!("app-{}", idx));
-        lockfile
-            .environments
-            .insert(format!("app-{}-{}", idx, primary), app_locked);
+        let key = format!("app-{}-{}", idx, primary);
+        let app_locked = resolver.env(&key, &app.env)?;
+        let (app_hash, app_rootfs) =
+            cas.materialize_fhs_env(&app_locked.domain, &app_locked.packages)?;
 
         let embedded_dir = stage_rootfs.join("graft/apps").join(&app_hash);
         copy_rootfs_into_staging(&app_rootfs, &embedded_dir)?;
+        meta.absorb(cas, &app_locked, &format!("graft/apps/{}/", app_hash), false);
 
-        let exposed_bins = install_in_os_shims(&stage_rootfs, &embedded_dir, &app_hash)?;
+        // Only expose binaries shipped by the requested (root) packages, never those of their
+        // dependency closure (e.g. Arch glibc's `ldd`/`locale`/`iconv` must not shadow Debian's).
+        let mut wanted_bins: Vec<String> = Vec::new();
+        for lp in &app_locked.packages {
+            if app_locked.roots.contains(&lp.name) {
+                wanted_bins.extend(cas.list_package_bins(&lp.sha256));
+            }
+        }
+        let exposed_bins =
+            install_in_os_shims(&stage_rootfs, &embedded_dir, &app_hash, Some(&wanted_bins))?;
         install_app_desktop_assets(&stage_rootfs, &embedded_dir, &exposed_bins)?;
         eprintln!(
             "    embedded {}:{} -> /graft/apps/{} (shims: {:?})",
             app.env.domain, primary, &app_hash[..12], exposed_bins
         );
+        lockfile.environments.insert(key, app_locked);
 
         app_records.push(IsolatedAppRecord {
             domain: app.env.domain.to_string(),
@@ -207,15 +235,35 @@ pub fn build_system_generation(
                 .toolchain
                 .as_ref()
                 .ok_or_else(|| format!("system build '{}' requires `toolchain`", bspec.name))?;
-            let tc_index = registry::load_registry_index(&tc.domain, &cas.root, opts.refresh)?;
-            let tc_locked = resolve_and_fetch_env_with_index(tc, &tc_index, cas)?;
+            let tc_locked = resolver.env(&format!("build-tc-{}", bspec.name), tc)?;
             let res = builder::run_build(bspec, &tc_locked, &opts.base_dir, cas, None)?;
-            install_build_output_into_rootfs(&res.output_dir, &stage_rootfs)?;
-            eprintln!(
-                "    embedded build '{}' ({}) -> /usr/local",
-                bspec.name,
-                if res.cached { "cached" } else { "fresh" }
-            );
+            if tc.domain == spec.base.domain {
+                install_build_output_into_rootfs(&res.output_dir, &stage_rootfs)?;
+                eprintln!(
+                    "    embedded build '{}' ({}) -> /usr/local",
+                    bspec.name,
+                    if res.cached { "cached" } else { "fresh" }
+                );
+            } else {
+                // Built against a different ABI domain (e.g. Arch toolchain on a Debian
+                // Rootstock): linking it into /usr/local would load Debian's libraries.
+                // Embed it together with its toolchain runtime as an isolated app instead.
+                let (tc_hash, tc_rootfs) =
+                    cas.materialize_fhs_env(&tc_locked.domain, &tc_locked.packages)?;
+                let app_hash = format!("{}-{}", &tc_hash[..12], &res.output_ca_hash[..12]);
+                let embedded_dir = stage_rootfs.join("graft/apps").join(&app_hash);
+                copy_rootfs_into_staging(&tc_rootfs, &embedded_dir)?;
+                copy_rootfs_into_staging(&res.output_dir, &embedded_dir)?;
+                meta.absorb(cas, &tc_locked, &format!("graft/apps/{}/", app_hash), false);
+                let out_bins = list_bins(&res.output_dir);
+                let exposed =
+                    install_in_os_shims(&stage_rootfs, &embedded_dir, &app_hash, Some(&out_bins))?;
+                install_isolated_build_sessions(&res.output_dir, &stage_rootfs, &exposed)?;
+                eprintln!(
+                    "    embedded foreign-ABI build '{}' ({}) as isolated app /graft/apps/{} (shims: {:?})",
+                    bspec.name, tc.domain, app_hash, exposed
+                );
+            }
             built_names.push(format!("{}@{}", bspec.name, &res.output_ca_hash[..12]));
             lockfile
                 .environments
@@ -266,6 +314,47 @@ pub fn build_system_generation(
         install_init(&stage_rootfs, spec, opts.init_bin.as_deref())?;
     }
 
+    // 5b. Build-time activation: replay postinst alternatives + depmod/ldconfig/locales/caches
+    eprintln!(
+        "==> [5b/6] Build-time activation ({} maintainer script(s))...",
+        meta.scripts.len()
+    );
+    let act = activate::activate_at_build_time(
+        &stage_rootfs,
+        &tmp_dir.join("activate"),
+        &meta.scripts,
+        kernel_release_dir.as_deref(),
+    )?;
+    if let Some(ref why) = act.skipped_reason {
+        eprintln!(
+            "    [warn] build-time activation skipped: {} (first-boot graft-activate will run instead)",
+            why
+        );
+    } else {
+        eprintln!(
+            "    replayed {} postinst script(s), {} alternative(s), activation session: {}",
+            act.postinst_run,
+            act.alternatives.len(),
+            if act.session_ok { "ok" } else { "failed" }
+        );
+        if act.session_ok {
+            fsx::write(
+                stage_rootfs.join(format!("var/lib/graft/activated-gen-{}", gen_id)),
+                "build-time\n",
+            )
+            .map_err(|e| format!("write activation marker: {}", e))?;
+        }
+    }
+    // Debian's /etc/shadow & /etc/gshadow are root:shadow 0640 (read by sgid `unix_chkpwd`,
+    // which screen lockers use to authenticate).
+    if let Some(shadow_gid) = lookup_group_gid(&stage_rootfs, "shadow") {
+        for f in ["etc/shadow", "etc/gshadow"] {
+            if stage_rootfs.join(f).exists() {
+                meta.owners.insert(f.to_string(), (0, shadow_gid));
+            }
+        }
+    }
+
     // 6. Pack initramfs (full RAM rootfs OR Stage-1 switch_root boot initrd)
     let tmp_initramfs = tmp_dir.join("initramfs.cpio.gz");
     let entry_count = if disk_rootfs {
@@ -278,7 +367,12 @@ pub fn build_system_generation(
         )?
     } else {
         eprintln!("==> [6/6] Packing reproducible initramfs.cpio.gz...");
-        cpio::pack_dir_to_initramfs_gz_with_modes(&stage_rootfs, &tmp_initramfs, &special_modes)?
+        cpio::pack_dir_to_initramfs_gz_with_meta(
+            &stage_rootfs,
+            &tmp_initramfs,
+            &meta.special_modes,
+            &meta.owners,
+        )?
     };
 
     let initramfs_bytes_vec =
@@ -320,7 +414,10 @@ pub fn build_system_generation(
             .unwrap_or_default(),
         root_device: root_fs_spec.map(|f| f.device.clone()),
         root_fs_type: root_fs_spec.map(|f| f.fs_type.clone()),
-        special_modes,
+        special_modes: meta.special_modes,
+        owners: meta.owners,
+        alternatives: act.alternatives,
+        build_time_activation: act.session_ok,
         declarative_files: spec.files.keys().cloned().collect(),
     };
 
@@ -414,16 +511,47 @@ fn build_stage1_switch_root_initrd(
         }
     }
 
-    // Copy kernel modules tree into Stage-1 initrd so `modprobe` can load `nvme`, `btrfs`, `xhci_pci`, etc.
+    // Copy only the requested storage/fs modules (+ dependency closure, decompressed) into the
+    // Stage-1 initrd so busybox `modprobe` can load `nvme`, `btrfs`, `xhci_pci`, etc.
+    let mut wanted: Vec<String> = spec.kernel_modules.initrd.clone();
+    for fs_spec in spec.filesystems.values() {
+        if !matches!(fs_spec.fs_type.as_str(), "tmpfs" | "proc" | "sysfs" | "devtmpfs" | "swap") {
+            wanted.push(fs_spec.fs_type.clone());
+        }
+    }
+    for m in ["vfat", "nls_cp437", "nls_iso8859_1"] {
+        wanted.push(m.to_string());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    wanted.retain(|m| seen.insert(m.clone()));
+    let mut load_order: Vec<String> = wanted.clone();
     if let Some(krel) = kernel_release {
         let mod_src = full_rootfs.join("usr/lib/modules").join(krel);
-        if mod_src.exists() {
-            let mod_dst = stage.join("lib/modules").join(krel);
+        let mod_dst = stage.join("lib/modules").join(krel);
+        if mod_src.join("modules.dep").exists() {
+            let closure = kmod::install_module_closure(&mod_src, &mod_dst, &wanted)?;
+            eprintln!(
+                "    stage-1 initrd modules: {} file(s), {:.1} MB (load order: {})",
+                closure.files,
+                closure.bytes as f64 / (1024.0 * 1024.0),
+                closure.load_order.join(" ")
+            );
+            load_order = closure.load_order;
+        } else if mod_src.exists() {
+            eprintln!(
+                "    [warn] {}/modules.dep missing (build-time depmod did not run); copying the full module tree into the initrd",
+                mod_src.display()
+            );
             copy_rootfs_into_staging(&mod_src, &mod_dst)?;
         }
     }
+    if !stage.join("bin/busybox").exists() {
+        return Err(
+            "Stage-1 initrd needs busybox: add `busybox-static` to the system `base`".to_string(),
+        );
+    }
 
-    let initrd_mods = spec.kernel_modules.initrd.join(" ");
+    let initrd_mods = load_order.join(" ");
     let init_script = format!(
         r#"#!/bin/sh
 export PATH="/bin:/sbin:/usr/bin:/usr/sbin"
@@ -434,8 +562,8 @@ mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 mount -t tmpfs tmpfs /run 2>/dev/null || true
 
 echo "[graft-initrd] Loading initrd kernel modules..."
-for mod in {initrd_mods} btrfs ext4 vfat; do
-  modprobe "$mod" 2>/dev/null || true
+for mod in {initrd_mods}; do
+  modprobe "$mod" 2>/dev/null || echo "[graft-initrd] warning: could not load module $mod"
 done
 
 ROOT_DEV=""
@@ -505,7 +633,7 @@ exec switch_root /newroot "$INIT_BIN"
     );
 
     let init_path = stage.join("init");
-    fs::write(&init_path, init_script).map_err(|e| format!("write stage1 /init: {}", e))?;
+    fsx::write(&init_path, init_script).map_err(|e| format!("write stage1 /init: {}", e))?;
     let _ = fs::set_permissions(&init_path, fs::Permissions::from_mode(0o755));
 
     let count = cpio::pack_dir_to_initramfs_gz(&stage, out_path)?;
@@ -578,7 +706,7 @@ fn install_app_desktop_assets(
                             &format!("Exec=/usr/local/bin/{}", bin),
                         );
                     }
-                    let _ = fs::write(apps_dst.join(&name), content);
+                    let _ = fsx::write(apps_dst.join(&name), content);
                 }
             }
         }
@@ -590,25 +718,209 @@ fn install_app_desktop_assets(
     Ok(())
 }
 
-fn resolve_and_fetch_env_with_index(
-    env: &EnvSpec,
-    index: &RegistryIndex,
-    cas: &Store,
-) -> Result<LockedEnv, String> {
-    let requested: Vec<String> = env.packages.iter().map(|p| p.name.clone()).collect();
-    let resolved = solver::resolve(index, &requested)?;
-    let mut locked_pkgs: Vec<LockedPackage> = Vec::with_capacity(resolved.packages.len());
-    for meta in &resolved.packages {
-        locked_pkgs.push(cas.fetch_and_store_package(meta, None)?);
+/// Resolves environments either from a replayed lockfile or from (cached) registry indices.
+struct EnvResolver<'a> {
+    cas: &'a Store,
+    refresh: bool,
+    lock: Option<&'a Lockfile>,
+    indices: BTreeMap<String, RegistryIndex>,
+}
+
+impl<'a> EnvResolver<'a> {
+    fn new(cas: &'a Store, opts: &'a BuildSystemOptions) -> Self {
+        Self {
+            cas,
+            refresh: opts.refresh,
+            lock: opts.lock.as_ref(),
+            indices: BTreeMap::new(),
+        }
     }
-    Ok(LockedEnv {
-        domain: env.domain.to_string(),
-        provider: env.domain.provider.clone(),
-        release: env.domain.release.clone(),
-        arch: env.domain.arch.clone(),
-        roots: resolved.roots,
-        packages: locked_pkgs,
-    })
+
+    fn index(&mut self, domain: &graft::lang::types::AbiDomain) -> Result<&RegistryIndex, String> {
+        let key = domain.to_string();
+        if !self.indices.contains_key(&key) {
+            let idx = registry::load_registry_index(domain, &self.cas.root, self.refresh)?;
+            self.indices.insert(key.clone(), idx);
+        }
+        Ok(&self.indices[&key])
+    }
+
+    /// Locked environment for `key` if it matches the requested domain & roots.
+    fn locked(&self, key: &str, domain: &str, roots: &[String], subset: bool) -> Option<LockedEnv> {
+        let env = self.lock?.environments.get(key)?;
+        if env.domain != domain {
+            return None;
+        }
+        let mut want: Vec<String> = roots.iter().map(|r| r.replace('_', "-")).collect();
+        let mut have: Vec<String> = env.roots.iter().map(|r| r.replace('_', "-")).collect();
+        want.sort();
+        have.sort();
+        let matches = if subset {
+            want.iter().all(|w| have.contains(w))
+        } else {
+            want == have
+        };
+        if !matches {
+            return None;
+        }
+        Some(env.clone())
+    }
+
+    fn env(&mut self, key: &str, env: &EnvSpec) -> Result<LockedEnv, String> {
+        self.env_full(key, env, false)
+    }
+
+    /// `with_essential`: for a Debian rootstock, also install every `Essential: yes` package
+    /// (bash/dash, coreutils, libc-bin, login, ...), which Debian never lists as dependencies.
+    fn env_full(&mut self, key: &str, env: &EnvSpec, with_essential: bool) -> Result<LockedEnv, String> {
+        let mut requested: Vec<String> = env.packages.iter().map(|p| p.name.clone()).collect();
+        let with_essential = with_essential && env.domain.provider == "debian";
+        if let Some(locked) = self.locked(key, &env.domain.to_string(), &requested, with_essential) {
+            eprintln!("    [lock] replaying {} ({} pkgs)", key, locked.packages.len());
+            for lp in &locked.packages {
+                self.cas.ensure_locked_package(lp)?;
+            }
+            return Ok(locked);
+        }
+        if self.lock.is_some() {
+            eprintln!("    [lock] '{}' changed since the lockfile; resolving fresh", key);
+        }
+        let cas = self.cas;
+        let index = self.index(&env.domain)?;
+        if with_essential {
+            for e in index.essential_packages() {
+                if !requested.contains(&e) {
+                    requested.push(e);
+                }
+            }
+        }
+        let resolved = solver::resolve(index, &requested)?;
+        let mut locked_pkgs: Vec<LockedPackage> = Vec::with_capacity(resolved.packages.len());
+        for meta in &resolved.packages {
+            locked_pkgs.push(cas.fetch_and_store_package(meta, None)?);
+        }
+        Ok(LockedEnv {
+            domain: env.domain.to_string(),
+            provider: env.domain.provider.clone(),
+            release: env.domain.release.clone(),
+            arch: env.domain.arch.clone(),
+            roots: resolved.roots,
+            packages: locked_pkgs,
+        })
+    }
+
+    fn kernel(&mut self, kref: &PkgRef) -> Result<(PackageMeta, LockedPackage), String> {
+        if let Some(env) = self.lock.and_then(|l| l.environments.get("kernel")) {
+            if env.domain == kref.domain.to_string() && env.packages.len() == 1 {
+                let lp = env.packages[0].clone();
+                self.cas.ensure_locked_package(&lp)?;
+                eprintln!("    [lock] replaying kernel {}-{}", lp.name, lp.version);
+                let meta = PackageMeta {
+                    name: lp.name.clone(),
+                    version: lp.version.clone(),
+                    arch: lp.arch.clone(),
+                    description: String::new(),
+                    license: String::new(),
+                    size: lp.size,
+                    installed_size: 0,
+                    upstream_checksum: lp.upstream_checksum.clone(),
+                    download_url: lp.url.clone(),
+                    depends: lp.depends.clone(),
+                    provides: Vec::new(),
+                    provider_priority: 0,
+                    conflicts: Vec::new(),
+                    essential: false,
+                };
+                return Ok((meta, lp));
+            }
+        }
+        let cas = self.cas;
+        let index = self.index(&kref.domain)?;
+        let kmeta = resolve_kernel_meta(index, kref)?;
+        let klocked = cas.fetch_and_store_package(&kmeta, None)?;
+        Ok((kmeta, klocked))
+    }
+}
+
+fn list_bins(out_dir: &Path) -> Vec<String> {
+    let mut bins = Vec::new();
+    for sub in ["bin", "usr/bin", "sbin", "usr/sbin"] {
+        if let Ok(rd) = fs::read_dir(out_dir.join(sub)) {
+            for e in rd.flatten() {
+                bins.push(e.file_name().to_string_lossy().to_string());
+            }
+        }
+    }
+    bins
+}
+
+/// Wayland session files / systemd user units of a foreign-ABI build, rewritten to its shims.
+fn install_isolated_build_sessions(
+    out_dir: &Path,
+    rootfs: &Path,
+    exposed: &[String],
+) -> Result<(), String> {
+    let ws_src = out_dir.join("share/wayland-sessions");
+    if let Ok(rd) = fs::read_dir(&ws_src) {
+        let dst = rootfs.join("usr/share/wayland-sessions");
+        fs::create_dir_all(&dst).map_err(|e| e.to_string())?;
+        for e in rd.flatten() {
+            let Ok(mut content) = fs::read_to_string(e.path()) else { continue };
+            content = rewrite_exec_lines(&content, exposed);
+            fsx::write(dst.join(e.file_name()), content).map_err(|e| e.to_string())?;
+        }
+    }
+    let su_src = out_dir.join("lib/systemd/user");
+    if let Ok(rd) = fs::read_dir(&su_src) {
+        let dst = rootfs.join("usr/lib/systemd/user");
+        fs::create_dir_all(&dst).map_err(|e| e.to_string())?;
+        for e in rd.flatten() {
+            let Ok(mut content) = fs::read_to_string(e.path()) else { continue };
+            content = rewrite_exec_lines(&content, exposed);
+            fsx::write(dst.join(e.file_name()), content).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Points `Exec=`/`ExecStart=` lines at `/usr/local/bin/<bin>` shims for exposed binaries.
+fn rewrite_exec_lines(content: &str, exposed: &[String]) -> String {
+    let mut out = String::new();
+    for line in content.lines() {
+        let mut l = line.to_string();
+        if let Some((key, val)) = line.split_once('=') {
+            if matches!(key.trim(), "Exec" | "TryExec" | "ExecStart" | "ExecStartPre") {
+                let mut parts = val.trim().splitn(2, ' ');
+                let cmd = parts.next().unwrap_or("");
+                let rest = parts.next();
+                let base = cmd.rsplit('/').next().unwrap_or(cmd);
+                if exposed.iter().any(|b| b == base) {
+                    l = format!("{}=/usr/local/bin/{}", key, base);
+                    if let Some(r) = rest {
+                        l.push(' ');
+                        l.push_str(r);
+                    }
+                }
+            }
+        }
+        out.push_str(&l);
+        out.push('\n');
+    }
+    out
+}
+
+fn lookup_group_gid(rootfs: &Path, group: &str) -> Option<u64> {
+    fs::read_to_string(rootfs.join("etc/group"))
+        .ok()?
+        .lines()
+        .find_map(|l| {
+            let parts: Vec<&str> = l.split(':').collect();
+            if parts.len() >= 3 && parts[0] == group {
+                parts[2].parse().ok()
+            } else {
+                None
+            }
+        })
 }
 
 /// Resolves a Debian/Alpine kernel package — if it's a metapackage like `linux-image-cloud-amd64`
@@ -760,6 +1072,7 @@ fn install_in_os_shims(
     os_rootfs: &Path,
     embedded_dir: &Path,
     app_hash: &str,
+    only: Option<&[String]>,
 ) -> Result<Vec<String>, String> {
     let loader_rel = find_relative_loader(embedded_dir).ok_or_else(|| {
         format!(
@@ -782,6 +1095,14 @@ fn install_in_os_shims(
                 if matches!(name.as_str(), "sh" | "ash" | "busybox" | "ldd") {
                     continue;
                 }
+                if let Some(allow) = only {
+                    if !allow.iter().any(|a| a == &name) {
+                        continue;
+                    }
+                }
+                if exposed.contains(&name) {
+                    continue;
+                }
                 let is_elf = fs::read(entry.path())
                     .map(|b| b.len() >= 4 && &b[..4] == b"\x7fELF")
                     .unwrap_or(false);
@@ -799,7 +1120,7 @@ fn install_in_os_shims(
                     lib_paths = lib_paths,
                     bin_sub = bin_sub
                 );
-                fs::write(&shim_path, script)
+                fsx::write(&shim_path, script)
                     .map_err(|e| format!("write in-OS shim {}: {}", name, e))?;
                 let _ = fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755));
                 exposed.push(name);
@@ -811,24 +1132,7 @@ fn install_in_os_shims(
 }
 
 fn find_relative_loader(app_root: &Path) -> Option<String> {
-    for dir in [
-        "lib",
-        "usr/lib",
-        "lib64",
-        "lib/x86_64-linux-gnu",
-        "usr/lib/x86_64-linux-gnu",
-    ] {
-        let full = app_root.join(dir);
-        if let Ok(entries) = fs::read_dir(&full) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with("ld-musl-") || name.starts_with("ld-linux") {
-                    return Some(format!("{}/{}", dir, name));
-                }
-            }
-        }
-    }
-    None
+    graft::runtime::find_loader_rel(app_root)
 }
 
 fn collect_relative_lib_dirs(app_root: &Path, prefix: &str) -> String {
@@ -855,7 +1159,7 @@ fn write_declarative_etc(
     apps: &[IsolatedAppRecord],
     service_names: &[String],
 ) -> Result<(), String> {
-    fs::write(rootfs.join("etc/hostname"), format!("{}\n", spec.hostname))
+    fsx::write(rootfs.join("etc/hostname"), format!("{}\n", spec.hostname))
         .map_err(|e| format!("write /etc/hostname: {}", e))?;
 
     let os_release = format!(
@@ -867,7 +1171,7 @@ fn write_declarative_etc(
          HOME_URL=\"https://github.com/graft-os\"\n",
         spec.base.domain, gen_id
     );
-    fs::write(rootfs.join("etc/os-release"), os_release)
+    fsx::write(rootfs.join("etc/os-release"), os_release)
         .map_err(|e| format!("write /etc/os-release: {}", e))?;
 
     let mut gen_txt = format!(
@@ -887,7 +1191,7 @@ fn write_declarative_etc(
     if !service_names.is_empty() {
         gen_txt.push_str(&format!("  Services   : {}\n", service_names.join(", ")));
     }
-    fs::write(rootfs.join("etc/graft/generation.txt"), gen_txt)
+    fsx::write(rootfs.join("etc/graft/generation.txt"), gen_txt)
         .map_err(|e| format!("write generation.txt: {}", e))?;
 
     if !spec.vars.is_empty() {
@@ -895,7 +1199,7 @@ fn write_declarative_etc(
         for (k, v) in &spec.vars {
             prof.push_str(&format!("export {}='{}'\n", k, v.replace('\'', "'\\''")));
         }
-        fs::write(rootfs.join("etc/profile.d/00-graft-vars.sh"), prof)
+        fsx::write(rootfs.join("etc/profile.d/00-graft-vars.sh"), prof)
             .map_err(|e| format!("write graft-vars.sh: {}", e))?;
     }
 
@@ -909,7 +1213,7 @@ fn write_declarative_etc(
             fs::create_dir_all(parent)
                 .map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
         }
-        fs::write(&target, content)
+        fsx::write(&target, content)
             .map_err(|e| format!("write declarative file '{}': {}", path_str, e))?;
     }
 
@@ -981,17 +1285,24 @@ done
         env_exports = env_exports
     );
 
-    fs::write(&init_path, script).map_err(|e| format!("write /init: {}", e))?;
+    fsx::write(&init_path, script).map_err(|e| format!("write /init: {}", e))?;
     let _ = fs::set_permissions(&init_path, fs::Permissions::from_mode(0o755));
     Ok(())
 }
 
 fn copy_rootfs_into_staging(src: &Path, dst: &Path) -> Result<(), String> {
+    copy_into_root(src, dst, dst)
+}
+
+/// Hardlink-copies `src` into `dst` (inside staging root `root`). Directories landing on a
+/// symlink (usrmerge `bin -> usr/bin`, `lib64 -> /usr/lib64`) are merged into the link target
+/// resolved *inside* `root`, never on the host.
+fn copy_into_root(src: &Path, dst: &Path, root: &Path) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {}", dst.display(), e))?;
     for entry_res in fs::read_dir(src).map_err(|e| format!("read_dir {}: {}", src.display(), e))? {
         let entry = entry_res.map_err(|e| format!("dir entry: {}", e))?;
         let fname = entry.file_name();
-        if fname == ".graft-complete" || fname == ".graft-modes.json" {
+        if graft::store::is_graft_metadata_name(&fname) {
             continue;
         }
         let s = entry.path();
@@ -999,19 +1310,28 @@ fn copy_rootfs_into_staging(src: &Path, dst: &Path) -> Result<(), String> {
         let meta = fs::symlink_metadata(&s)
             .map_err(|e| format!("lstat {}: {}", s.display(), e))?;
         let ft = meta.file_type();
+        let dmeta = d.symlink_metadata().ok();
         if ft.is_symlink() {
             let target = fs::read_link(&s).map_err(|e| format!("read_link: {}", e))?;
-            if d.symlink_metadata().map(|m| m.file_type().is_dir()).unwrap_or(false) {
+            if dmeta.as_ref().map(|m| m.file_type().is_dir()).unwrap_or(false) {
                 continue;
             }
-            if d.symlink_metadata().is_ok() {
+            if dmeta.is_some() {
                 let _ = fs::remove_file(&d);
             }
             let _ = symlink(&target, &d);
         } else if ft.is_dir() {
-            copy_rootfs_into_staging(&s, &d)?;
+            let real = if dmeta.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                graft::store::resolve_dir_in_root(root, &d)
+            } else {
+                d.clone()
+            };
+            if !real.starts_with(root) {
+                continue;
+            }
+            copy_into_root(&s, &real, root)?;
         } else if ft.is_file() {
-            if d.symlink_metadata().is_ok() {
+            if dmeta.is_some() {
                 let _ = fs::remove_file(&d);
             }
             if fs::hard_link(&s, &d).is_err() {
