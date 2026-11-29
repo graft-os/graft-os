@@ -8,7 +8,6 @@ description = "Declarative immutable Linux distribution builder powered by graft
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 fatfs = "0.3"
-backhand = { version = "0.25", default-features = false, features = ["zstd", "gzip", "parallel"] }
 flate2 = "1"
 graft = { git = "https://github.com/graft-os/graft.git", branch = "main" }
 hex = "0.4"

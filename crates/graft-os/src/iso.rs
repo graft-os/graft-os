@@ -287,19 +287,15 @@ pub fn build_fat_esp_image(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, Strin
 // Pure-Rust ISO9660 + El Torito (UEFI Platform 0xEF) Image Writer
 // ============================================================================
 
-/// Contents of one ISO file: in memory, or streamed from disk while the image is written.
+/// Contents of one ISO file.
 pub enum IsoSource {
     Bytes(Vec<u8>),
-    File(PathBuf),
 }
 
 impl IsoSource {
     fn len(&self) -> Result<u64, String> {
         match self {
             IsoSource::Bytes(b) => Ok(b.len() as u64),
-            IsoSource::File(p) => fs::metadata(p)
-                .map(|m| m.len())
-                .map_err(|e| format!("stat {}: {}", p.display(), e)),
         }
     }
 }
@@ -452,11 +448,6 @@ pub fn write_iso9660_el_torito<W: Write + Seek>(
     for (key, (lba, _len)) in &file_extents {
         match sources.get(key) {
             Some(IsoSource::Bytes(b)) => put(out, *lba, b)?,
-            Some(IsoSource::File(p)) => {
-                out.seek(SeekFrom::Start(*lba as u64 * SECTOR_SIZE as u64)).map_err(io)?;
-                let mut f = fs::File::open(p).map_err(|e| format!("open {}: {}", p.display(), e))?;
-                std::io::copy(&mut f, out).map_err(|e| format!("copy {}: {}", p.display(), e))?;
-            }
             None => return Err(format!("internal: no source for ISO file {}", key)),
         }
     }
