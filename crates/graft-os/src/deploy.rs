@@ -289,7 +289,7 @@ fn create_user_homes(target: &Path) -> Result<usize, String> {
             continue;
         }
         let (Ok(uid), Ok(gid)) = (f[2].parse::<u32>(), f[3].parse::<u32>()) else { continue };
-        if uid < 1000 || uid >= 60000 || !f[5].starts_with("/home/") {
+        if !(1000..60000).contains(&uid) || !f[5].starts_with("/home/") {
             continue;
         }
         let home = target.join(f[5].trim_start_matches('/'));

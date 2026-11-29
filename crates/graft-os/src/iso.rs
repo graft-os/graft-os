@@ -227,7 +227,7 @@ pub fn build_fat_esp_image(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, Strin
     let total_payload: usize = files.iter().map(|(_, b)| b.len()).sum();
     // Ensure enough headroom for FAT tables + directory entries (minimum 4 MB, rounded to 2048-byte ISO sector)
     let raw_size = (total_payload + 4 * 1024 * 1024).max(4 * 1024 * 1024);
-    let img_size = ((raw_size + SECTOR_SIZE - 1) / SECTOR_SIZE) * SECTOR_SIZE;
+    let img_size = raw_size.div_ceil(SECTOR_SIZE) * SECTOR_SIZE;
 
     let mut img = vec![0u8; img_size];
     {
@@ -409,7 +409,7 @@ fn assign_file_lbas(
         };
         let lba = *next_lba;
         let len = data.len() as u32;
-        let sectors = ((data.len() + SECTOR_SIZE - 1) / SECTOR_SIZE).max(1) as u32;
+        let sectors = data.len().div_ceil(SECTOR_SIZE).max(1) as u32;
         *next_lba += sectors;
         extents.insert(key, (lba, len));
         blobs.push((lba, data.clone()));
@@ -466,7 +466,7 @@ fn assign_dir_lbas(
     lbas: &mut BTreeMap<String, u32>,
 ) {
     let size = sizes[prefix];
-    let sectors = (size as usize + SECTOR_SIZE - 1) / SECTOR_SIZE;
+    let sectors = (size as usize).div_ceil(SECTOR_SIZE);
     lbas.insert(prefix.to_string(), *next_lba);
     *next_lba += sectors as u32;
 
@@ -641,7 +641,7 @@ fn build_el_torito_catalog(boot_lba: u32, boot_len_bytes: u32) -> [u8; SECTOR_SI
     cat[32] = 0x88; // Bootable
     cat[33] = 0x00; // No Emulation (required for UEFI ESP)
     // Sector count in 512-byte virtual sectors (0 means entire FAT image if > 65535)
-    let sectors_512 = (boot_len_bytes + 511) / 512;
+    let sectors_512 = boot_len_bytes.div_ceil(512);
     let count_u16: u16 = if sectors_512 <= u16::MAX as u32 {
         sectors_512 as u16
     } else {

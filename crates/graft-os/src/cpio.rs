@@ -122,6 +122,7 @@ fn collect_sorted(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_newc_entry<W: Write>(
     w: &mut W,
     ino: u32,

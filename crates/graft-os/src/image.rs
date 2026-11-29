@@ -826,6 +826,7 @@ impl<'a> EnvResolver<'a> {
                     upstream_checksum: lp.upstream_checksum.clone(),
                     download_url: lp.url.clone(),
                     depends: lp.depends.clone(),
+                    recommends: Vec::new(),
                     provides: Vec::new(),
                     provider_priority: 0,
                     conflicts: Vec::new(),
