@@ -37,6 +37,7 @@ cargo run -p graft-os -- switch systems/minimal-debian.graft
 cargo run -p graft-os -- switch systems/workstation.graft
 cargo run -p graft-os -- generations
 cargo run -p graft-os -- diff 1 2
+cargo run -p graft-os -- diff            # previous -> current
 
 # 4. Build a bootable UEFI ISO (GRUB multi-generation menu OR direct Linux EFI Stub!)
 cargo run -p graft-os -- iso --bootloader grub -o graftos-grub.iso

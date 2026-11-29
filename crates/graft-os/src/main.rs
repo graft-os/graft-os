@@ -11,7 +11,13 @@ mod services;
 mod systemd;
 mod validate;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CheckFormat {
+    Human,
+    Github,
+}
 use deploy::DeployOptions;
 use generations::{render_diff, GenerationStore};
 use graft::lang;
@@ -37,7 +43,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Statically type-check a system.graft definition (catches ABI domain mismatches before building!)
-    Check { file: PathBuf },
+    Check {
+        file: PathBuf,
+        /// Output format: human (default) or github (Actions `::error` annotations)
+        #[arg(long, value_enum, default_value = "human")]
+        format: CheckFormat,
+    },
     /// Resolve every environment of a system without downloading packages (dry run):
     /// prints package counts, download size and any solver errors
     Plan {
@@ -97,7 +108,10 @@ enum Commands {
         esp: Option<PathBuf>,
     },
     /// Show package, kernel, and isolated-app differences between two generations
-    Diff { from: u64, to: u64 },
+    ///
+    /// With no IDs, compares the generation before the current one with the current one;
+    /// with one ID, compares it with the current one.
+    Diff { from: Option<u64>, to: Option<u64> },
     /// Inspect manifest details of a generation (defaults to current)
     Inspect { id: Option<u64> },
     /// Build a bootable UEFI ISO9660 image (pure Rust, zero xorriso/grub-mkrescue required!)
@@ -172,23 +186,51 @@ fn main() -> ExitCode {
 
 fn dispatch(cli: Cli) -> Result<ExitCode, String> {
     match cli.command {
-        Commands::Check { file } => {
+        Commands::Check { file, format } => {
             let src = read_source(&file)?;
             let filename = file.display().to_string();
+            let github = format == CheckFormat::Github;
             match lang::check_all_file(&src, &file) {
                 Ok(types) => {
-                    println!("OK: {} passed static GraftOS type check.", filename);
-                    for (k, t) in types {
-                        println!("  {} : {}", k, t);
+                    if !github {
+                        println!("OK: {} passed static GraftOS type check.", filename);
+                        for (k, t) in types {
+                            println!("  {} : {}", k, t);
+                        }
                     }
                     // Evaluate every `system { ... }` binding and validate it offline.
-                    let (_, output) = lang::check_and_eval_file(&src, &file)
-                        .map_err(|d| d.render(&filename, &src))?;
+                    let (_, output) = match lang::check_and_eval_file(&src, &file) {
+                        Ok(o) => o,
+                        Err(d) if github => {
+                            println!("{}", d.to_github_annotation(&filename, &src));
+                            return Err(format!("evaluation failed in {}", filename));
+                        }
+                        Err(d) => return Err(d.render(&filename, &src)),
+                    };
                     let mut errors = 0;
                     for (name, v) in &output.bindings {
                         if let Value::System(spec) = v {
                             let report = validate::validate_system(spec);
-                            print_validation(name, &report);
+                            if github {
+                                for e in &report.errors {
+                                    println!(
+                                        "::error file={},title=graft-os validation::system `{}`: {}",
+                                        filename,
+                                        name,
+                                        e.replace('%', "%25").replace('\n', "%0A")
+                                    );
+                                }
+                                for w in &report.warnings {
+                                    println!(
+                                        "::warning file={},title=graft-os validation::system `{}`: {}",
+                                        filename,
+                                        name,
+                                        w.replace('%', "%25").replace('\n', "%0A")
+                                    );
+                                }
+                            } else {
+                                print_validation(name, &report);
+                            }
                             errors += report.errors.len();
                         }
                     }
@@ -199,7 +241,11 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 }
                 Err(diags) => {
                     for d in &diags {
-                        eprintln!("{}", d.render(&filename, &src));
+                        if github {
+                            println!("{}", d.to_github_annotation(&filename, &src));
+                        } else {
+                            eprintln!("{}", d.render(&filename, &src));
+                        }
                     }
                     Err(format!("{} error(s) in {}", diags.len(), filename))
                 }
@@ -401,6 +447,21 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         }
         Commands::Diff { from, to } => {
             let gen_store = GenerationStore::open(GenerationStore::default_root())?;
+            let current = gen_store.current_id();
+            let to = match to.or(if from.is_some() { current } else { None }) {
+                Some(t) => t,
+                None => current.ok_or("no current generation; pass explicit generation IDs")?,
+            };
+            let from = match from {
+                Some(f) => f,
+                None => gen_store
+                    .list()?
+                    .iter()
+                    .map(|m| m.id)
+                    .filter(|&id| id < to)
+                    .max()
+                    .ok_or_else(|| format!("no generation older than #{} to diff against", to))?,
+            };
             let ma = gen_store.load_manifest(from)?;
             let mb = gen_store.load_manifest(to)?;
             print!("{}", render_diff(&ma, &mb));

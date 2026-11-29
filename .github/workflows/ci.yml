@@ -24,5 +24,5 @@ jobs:
       - name: Type-check example systems
         run: |
           for f in systems/*.graft; do
-            cargo run -q -p graft-os -- check "$f"
+            cargo run -q -p graft-os -- check --format github "$f"
           done
