@@ -3,7 +3,7 @@
 
 let ghostty_opts = {
   host_shell      = true,
-  host_shell_args = [ "--command={}" ],
+  host_shell_args = [ "--command=exec {}" ],
 }
 
 let alacritty_opts = {
