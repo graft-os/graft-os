@@ -55,8 +55,22 @@ pub fn validate_system(spec: &SystemSpec) -> Report {
         r.errors.push(format!("services: {}", e));
     }
     for (name, svc) in &spec.services {
+        // Names become file names (/etc/graft/services/<name>.sh, /run/graft-sv/<name>.*).
+        if !is_valid_service_name(name) {
+            r.errors.push(format!(
+                "services.\"{}\": service names must match [A-Za-z0-9_][A-Za-z0-9_.@-]* (they become file names)",
+                name
+            ));
+        }
         if svc.exec.trim().is_empty() {
             r.errors.push(format!("services.{}: `exec` is empty", name));
+        }
+        // services.list is a `|`-separated, line-oriented table.
+        if svc.description.contains(['|', '\n', '\r']) {
+            r.errors.push(format!(
+                "services.{}: description must not contain '|' or line breaks",
+                name
+            ));
         }
     }
 
@@ -137,6 +151,15 @@ fn validate_users(spec: &SystemSpec, r: &mut Report) {
             ));
         }
     }
+}
+
+fn is_valid_service_name(n: &str) -> bool {
+    n.len() <= 64
+        && n.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        && n.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '@' | '-'))
 }
 
 fn is_valid_hostname(h: &str) -> bool {
@@ -232,6 +255,20 @@ mod tests {
     }
 
     #[test]
+    fn rejects_unsafe_service_names_and_descriptions() {
+        let s = spec_of(
+            r#"let default = system {
+                hostname = "box",
+                base = compose debian.{ bash },
+                services = { "../evil" = { exec = "x", description = "a|b" } },
+            }"#,
+        );
+        let all = validate_system(&s).errors.join("\n");
+        assert!(all.contains("services.\"../evil\": service names must match"), "{}", all);
+        assert!(all.contains("description must not contain '|'"), "{}", all);
+    }
+
+    #[test]
     fn path_and_name_helpers() {
         assert!(is_safe_absolute_path("/etc/x.conf"));
         assert!(!is_safe_absolute_path("/"));
@@ -240,6 +277,11 @@ mod tests {
         assert!(is_valid_username("jihoo"));
         assert!(!is_valid_username("Root"));
         assert!(is_valid_hostname("a-b1"));
+        assert!(is_valid_service_name("getty@tty1"));
+        assert!(is_valid_service_name("nginx.main"));
+        assert!(!is_valid_service_name("../etc"));
+        assert!(!is_valid_service_name(".hidden"));
+        assert!(!is_valid_service_name("has space"));
         assert!(!is_valid_hostname("a.b"));
     }
 }

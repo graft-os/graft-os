@@ -276,8 +276,13 @@ case "$cmd" in
     echo "Restarted $name"
     ;;
   logs)
-    name="${2:?usage: graft-ctl logs <service>}"
+    name="${2:?usage: graft-ctl logs <service> [-f]}"
+    if [ ! -x "$SV_DIR/$name.sh" ]; then
+      echo "graft-ctl: unknown service '$name'" >&2
+      exit 1
+    fi
     if [ "${3:-}" = "-f" ]; then
+      touch "$LOG_DIR/$name.log"
       exec tail -f "$LOG_DIR/$name.log"
     fi
     cat "$LOG_DIR/$name.log" 2>/dev/null || echo "(no logs for $name)"
