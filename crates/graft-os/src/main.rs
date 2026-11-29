@@ -170,7 +170,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         Commands::Check { file } => {
             let src = read_source(&file)?;
             let filename = file.display().to_string();
-            match lang::check_only_file(&src, &file) {
+            match lang::check_all_file(&src, &file) {
                 Ok(types) => {
                     println!("OK: {} passed static GraftOS type check.", filename);
                     for (k, t) in types {
@@ -178,7 +178,12 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     }
                     Ok(ExitCode::SUCCESS)
                 }
-                Err(d) => Err(d.render(&filename, &src)),
+                Err(diags) => {
+                    for d in &diags {
+                        eprintln!("{}", d.render(&filename, &src));
+                    }
+                    Err(format!("{} error(s) in {}", diags.len(), filename))
+                }
             }
         }
         Commands::Plan {
@@ -316,7 +321,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     m.base_packages.len(),
                     m.isolated_apps.len(),
                     m.initramfs_bytes as f64 / (1024.0 * 1024.0),
-                    &m.initramfs_sha256[..12],
+                    generations::short_hash(&m.initramfs_sha256, 12),
                 );
             }
             Ok(ExitCode::SUCCESS)
@@ -585,7 +590,7 @@ fn print_built_summary(built: &image::BuiltGeneration, switched: bool) {
         built.initramfs_path.display(),
         m.initramfs_bytes as f64 / (1024.0 * 1024.0),
         m.initramfs_entries,
-        &m.initramfs_sha256[..16]
+        generations::short_hash(&m.initramfs_sha256, 16)
     );
     if !m.builds.is_empty() {
         println!("  Builds     : {:?}", m.builds);
