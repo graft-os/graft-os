@@ -141,6 +141,9 @@ enum Commands {
         /// Optional static Rust `graft-init` binary to embed as PID 1 (/init)
         #[arg(long)]
         init_bin: Option<PathBuf>,
+        /// Optional `graft-exec` binary to embed for `sandbox(...)` apps (/graft/bin/graft-exec)
+        #[arg(long)]
+        exec_bin: Option<PathBuf>,
         /// Force refresh of cached upstream registry indices
         #[arg(long)]
         refresh: bool,
@@ -158,6 +161,8 @@ enum Commands {
         target: Option<String>,
         #[arg(long)]
         init_bin: Option<PathBuf>,
+        #[arg(long)]
+        exec_bin: Option<PathBuf>,
         #[arg(long)]
         refresh: bool,
         #[arg(long)]
@@ -441,6 +446,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             file,
             target,
             init_bin,
+            exec_bin,
             refresh,
             skip_kernel,
             lock,
@@ -455,6 +461,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 &BuildSystemOptions {
                     base_dir: file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf(),
                     init_bin,
+                    exec_bin,
                     refresh,
                     skip_kernel,
                     lock: load_lock(lock.as_deref())?,
@@ -549,6 +556,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             file,
             target,
             init_bin,
+            exec_bin,
             refresh,
             skip_kernel,
             lock,
@@ -563,6 +571,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 &BuildSystemOptions {
                     base_dir: file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf(),
                     init_bin,
+                    exec_bin,
                     refresh,
                     skip_kernel,
                     lock: load_lock(lock.as_deref())?,
@@ -731,6 +740,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     &BuildSystemOptions {
                         base_dir: file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf(),
                         init_bin: None,
+                        exec_bin: None,
                         refresh,
                         skip_kernel: false,
                         lock: load_lock(lock.as_deref())?,

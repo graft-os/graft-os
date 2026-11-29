@@ -20,6 +20,9 @@ use std::path::{Path, PathBuf};
 pub struct BuildSystemOptions {
     pub base_dir: PathBuf,
     pub init_bin: Option<PathBuf>,
+    /// Optional path to `graft-exec` (required only when `sandbox(...)` apps are declared;
+    /// auto-discovered next to `graft-os`, in `~/.graft/bin`, or on `$PATH` if omitted).
+    pub exec_bin: Option<PathBuf>,
     pub refresh: bool,
     pub skip_kernel: bool,
     /// Replay exactly the packages recorded in this lockfile (e.g. a previous generation's
@@ -92,11 +95,30 @@ pub fn build_system_generation(
     let mut resolver = EnvResolver::new(cas, opts);
 
     // 1. Siphon Rootstock base environment (+ optional firmware)
+    let any_sandbox = spec.apps.iter().any(|a| a.is_sandbox());
+    let any_host_shell = spec
+        .apps
+        .iter()
+        .any(|a| a.sandbox_options().is_some_and(|o| o.host_shell));
+    let mut base_spec = spec.base.clone();
+    if any_sandbox
+        && matches!(
+            base_spec.domain.provider.as_str(),
+            "debian" | "ubuntu" | "arch" | "cachyos" | "alpine"
+        )
+        && !base_spec.packages.iter().any(|p| p.name == "bubblewrap")
+    {
+        base_spec.packages.push(PkgRef {
+            domain: base_spec.domain.clone(),
+            name: "bubblewrap".to_string(),
+            version_req: None,
+        });
+    }
     eprintln!(
         "==> [1/6] Resolving Rootstock base ({})...",
-        spec.base.domain
+        base_spec.domain
     );
-    let base_locked = resolver.env_full("rootstock", &spec.base, true)?;
+    let base_locked = resolver.env_full("rootstock", &base_spec, true)?;
     meta.absorb(cas, &base_locked, "", true);
     lockfile
         .environments
@@ -171,6 +193,7 @@ pub fn build_system_generation(
                     arch: kref.domain.arch.clone(),
                     roots: vec![kmeta.name.clone()],
                     packages: vec![klocked],
+                    variant: None,
                 },
             );
         }
@@ -178,11 +201,73 @@ pub fn build_system_generation(
         eprintln!("==> [2/6] Skipping kernel download (--skip-kernel)");
     }
 
-    // 3. Embed cross-distro isolated apps under `/graft/apps/<hash>` + GUI-aware shims + `.desktop`/icons
+    // 3. Embed cross-distro isolated & sandboxed apps under `/graft/apps/<hash>` + shims + exports
     eprintln!(
-        "==> [3/6] Embedding {} isolated cross-distro app(s)...",
+        "==> [3/6] Embedding {} cross-distro app(s)...",
         spec.apps.len()
     );
+    if any_sandbox {
+        let exec_src = graft::runtime::sandbox::find_graft_exec_binary(opts.exec_bin.as_deref())
+            .ok_or_else(|| {
+                "`graft-exec` binary is required when `sandbox(...)` apps are declared in `system.apps`.\n\
+                 Build it with `cargo build --release -p graft-exec` (or pass `--exec-bin <path>`)."
+                    .to_string()
+            })?;
+        let exec_dst = stage_rootfs.join("graft/bin/graft-exec");
+        if let Some(parent) = exec_dst.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir /graft/bin: {}", e))?;
+        }
+        fs::copy(&exec_src, &exec_dst)
+            .map_err(|e| format!("install /graft/bin/graft-exec: {}", e))?;
+        let _ = fs::set_permissions(&exec_dst, fs::Permissions::from_mode(0o755));
+
+        // Provision unprivileged userns sysctl + AppArmor profile for bwrap
+        let sysctl_p = stage_rootfs.join("etc/sysctl.d/90-graft-userns.conf");
+        if let Some(parent) = sysctl_p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fsx::write(&sysctl_p, graft::runtime::sandbox::render_userns_sysctl())
+            .map_err(|e| format!("write 90-graft-userns.conf: {}", e))?;
+        let aa_p = stage_rootfs.join("etc/apparmor.d/graft-bwrap");
+        if let Some(parent) = aa_p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fsx::write(&aa_p, graft::runtime::sandbox::render_bwrap_apparmor_profile())
+            .map_err(|e| format!("write apparmor graft-bwrap: {}", e))?;
+    }
+    if any_host_shell {
+        if spec.init == "systemd" {
+            let unit_dir = stage_rootfs.join("usr/lib/systemd/user");
+            fs::create_dir_all(&unit_dir).map_err(|e| format!("mkdir systemd user dir: {}", e))?;
+            fsx::write(
+                unit_dir.join("graft-hostd.socket"),
+                graft::runtime::sandbox::render_hostd_systemd_socket(),
+            )
+            .map_err(|e| format!("write graft-hostd.socket: {}", e))?;
+            fsx::write(
+                unit_dir.join("graft-hostd.service"),
+                graft::runtime::sandbox::render_hostd_systemd_service("/graft/bin/graft-exec"),
+            )
+            .map_err(|e| format!("write graft-hostd.service: {}", e))?;
+            let wants = stage_rootfs.join("etc/systemd/user/sockets.target.wants");
+            fs::create_dir_all(&wants).map_err(|e| format!("mkdir sockets.target.wants: {}", e))?;
+            let link = wants.join("graft-hostd.socket");
+            if link.symlink_metadata().is_ok() {
+                let _ = fs::remove_file(&link);
+            }
+            symlink("/usr/lib/systemd/user/graft-hostd.socket", &link)
+                .map_err(|e| format!("enable graft-hostd.socket: {}", e))?;
+        } else {
+            let autostart = stage_rootfs.join("etc/xdg/autostart");
+            fs::create_dir_all(&autostart).map_err(|e| format!("mkdir autostart: {}", e))?;
+            fsx::write(
+                autostart.join("graft-hostd.desktop"),
+                graft::runtime::sandbox::render_hostd_xdg_autostart("/graft/bin/graft-exec"),
+            )
+            .map_err(|e| format!("write graft-hostd.desktop: {}", e))?;
+        }
+    }
+
     let mut app_records = Vec::new();
     for (idx, app) in spec.apps.iter().enumerate() {
         let primary = app
@@ -190,13 +275,34 @@ pub fn build_system_generation(
             .clone()
             .unwrap_or_else(|| format!("app-{}", idx));
         let key = format!("app-{}-{}", idx, primary);
-        let app_locked = resolver.env(&key, &app.env)?;
-        let (app_hash, app_rootfs) =
+        let app_locked = if let Some(sopts) = app.sandbox_options() {
+            resolver.sandbox_env(
+                &key,
+                &app.env,
+                sopts,
+                spec.input_method.as_deref(),
+                &spec.vars,
+            )?
+        } else {
+            resolver.env(&key, &app.env)?
+        };
+        if !app.is_sandbox() && app.env.domain != spec.base.domain {
+            let gui_pkgs = graft::registry::solver::detect_gui_or_gpu_packages(
+                app_locked.packages.iter().map(|p| &p.name),
+            );
+            if !gui_pkgs.is_empty() {
+                return Err(format!(
+                    "system.apps entry '{}' ({}) uses `isolate(...)` across graphics ABI domain (base is {}) and pulls GUI/GPU libraries ({}).\n\
+                     Use `sandbox(...)` instead of `isolate(...)` so it runs inside a canonical FHS namespace.",
+                    primary,
+                    app.env.domain,
+                    spec.base.domain,
+                    gui_pkgs.join(", ")
+                ));
+            }
+        }
+        let (base_hash, base_rootfs) =
             cas.materialize_fhs_env(&app_locked.domain, &app_locked.packages)?;
-
-        let embedded_dir = stage_rootfs.join("graft/apps").join(&app_hash);
-        copy_rootfs_into_staging(&app_rootfs, &embedded_dir)?;
-        meta.absorb(cas, &app_locked, &format!("graft/apps/{}/", app_hash), false);
 
         // Only expose binaries shipped by the requested (root) packages, never those of their
         // dependency closure (e.g. Arch glibc's `ldd`/`locale`/`iconv` must not shadow Debian's).
@@ -206,13 +312,60 @@ pub fn build_system_generation(
                 wanted_bins.extend(cas.list_package_bins(&lp.sha256));
             }
         }
-        link_nix_store_paths(&stage_rootfs, &embedded_dir, &format!("/graft/apps/{}", app_hash))?;
-        let exposed_bins =
-            install_in_os_shims(&stage_rootfs, &embedded_dir, &app_hash, Some(&wanted_bins))?;
-        install_app_desktop_assets(&stage_rootfs, &embedded_dir, &exposed_bins)?;
+
+        let (app_hash, exposed_bins) = if let Some(sopts) = app.sandbox_options() {
+            let (act_hash, act_rootfs) =
+                graft::runtime::sandbox::materialize_activated_sandbox_rootfs(
+                    &cas.root,
+                    &base_hash,
+                    &base_rootfs,
+                )?;
+            let embedded_dir = stage_rootfs.join("graft/apps").join(&act_hash);
+            copy_rootfs_into_staging(&act_rootfs, &embedded_dir)?;
+            meta.absorb(cas, &app_locked, &format!("graft/apps/{}/", act_hash), false);
+            let app_prefix = format!("/graft/apps/{}", act_hash);
+            let spec_dir_host = embedded_dir.join(".graft-specs");
+            let spec_dir_runtime = format!("{}/.graft-specs", app_prefix);
+            let exposed = graft::runtime::sandbox::write_sandbox_shims(
+                &stage_rootfs.join("usr/local/bin"),
+                &spec_dir_host,
+                &spec_dir_runtime,
+                &embedded_dir,
+                &[app_prefix],
+                &["/graft/bin/graft-exec".to_string(), "graft-exec".to_string()],
+                Some(&wanted_bins),
+                sopts,
+                &[],
+            )?;
+            graft::runtime::sandbox::export_sandbox_assets(
+                &stage_rootfs.join("usr/local/share"),
+                &embedded_dir,
+                "/usr/local/bin",
+                &exposed,
+            )?;
+            (act_hash, exposed)
+        } else {
+            let embedded_dir = stage_rootfs.join("graft/apps").join(&base_hash);
+            copy_rootfs_into_staging(&base_rootfs, &embedded_dir)?;
+            meta.absorb(cas, &app_locked, &format!("graft/apps/{}/", base_hash), false);
+            link_nix_store_paths(
+                &stage_rootfs,
+                &embedded_dir,
+                &format!("/graft/apps/{}", base_hash),
+            )?;
+            let exposed =
+                install_in_os_shims(&stage_rootfs, &embedded_dir, &base_hash, Some(&wanted_bins))?;
+            install_app_desktop_assets(&stage_rootfs, &embedded_dir, &exposed)?;
+            (base_hash, exposed)
+        };
+
         eprintln!(
-            "    embedded {}:{} -> /graft/apps/{} (shims: {:?})",
-            app.env.domain, primary, &app_hash[..12], exposed_bins
+            "    embedded {} {}:{} -> /graft/apps/{} (shims: {:?})",
+            app.mode.label(),
+            app.env.domain,
+            primary,
+            &app_hash[..12],
+            exposed_bins
         );
         lockfile.environments.insert(key, app_locked);
 
@@ -221,6 +374,7 @@ pub fn build_system_generation(
             primary_pkg: primary,
             env_hash: app_hash,
             exposed_bins,
+            mode: app.mode.label().to_string(),
         });
     }
 
@@ -857,12 +1011,53 @@ impl<'a> EnvResolver<'a> {
         self.env_full(key, env, false)
     }
 
+    pub(crate) fn sandbox_env(
+        &mut self,
+        key: &str,
+        env: &EnvSpec,
+        sopts: &graft::lang::eval::SandboxOptions,
+        input_method: Option<&str>,
+        vars: &BTreeMap<String, String>,
+    ) -> Result<LockedEnv, String> {
+        let orig_roots: Vec<String> = env.packages.iter().map(|p| p.name.clone()).collect();
+        let variant = graft::runtime::sandbox::sandbox_lock_variant(sopts, input_method, vars);
+        if let Some(locked) = self
+            .locked(key, &env.domain.to_string(), &orig_roots, true)
+            .filter(|l| l.variant.as_deref() == Some(variant.as_str()))
+        {
+            eprintln!("    [lock] replaying {} ({} pkgs)", key, locked.packages.len());
+            for lp in &locked.packages {
+                self.cas.ensure_locked_package(lp)?;
+            }
+            return Ok(locked);
+        }
+        let index = self.index(&env.domain)?;
+        let augmented =
+            graft::runtime::sandbox::augment_sandbox_env(env, sopts, input_method, vars, index);
+        let requested: Vec<String> = augmented.packages.iter().map(|p| p.name.clone()).collect();
+        let resolved = solver::resolve(index, &requested)?;
+        let locked_pkgs = self.cas.fetch_and_store_packages(&resolved.packages, 6)?;
+        Ok(LockedEnv {
+            domain: env.domain.to_string(),
+            provider: env.domain.provider.clone(),
+            release: env.domain.release.clone(),
+            arch: env.domain.arch.clone(),
+            // Keep only the user's requested packages as `roots` so Mesa/IM helper binaries don't leak to PATH
+            roots: orig_roots,
+            packages: locked_pkgs,
+            variant: Some(variant),
+        })
+    }
+
     /// `with_essential`: for a Debian rootstock, also install every `Essential: yes` package
     /// (bash/dash, coreutils, libc-bin, login, ...), which Debian never lists as dependencies.
     fn env_full(&mut self, key: &str, env: &EnvSpec, with_essential: bool) -> Result<LockedEnv, String> {
         let mut requested: Vec<String> = env.packages.iter().map(|p| p.name.clone()).collect();
         let with_essential = with_essential && matches!(env.domain.provider.as_str(), "debian" | "ubuntu");
-        if let Some(locked) = self.locked(key, &env.domain.to_string(), &requested, with_essential) {
+        if let Some(locked) = self
+            .locked(key, &env.domain.to_string(), &requested, with_essential)
+            .filter(|l| l.variant.is_none())
+        {
             eprintln!("    [lock] replaying {} ({} pkgs)", key, locked.packages.len());
             for lp in &locked.packages {
                 self.cas.ensure_locked_package(lp)?;
@@ -893,6 +1088,7 @@ impl<'a> EnvResolver<'a> {
             arch: env.domain.arch.clone(),
             roots: resolved.roots,
             packages: locked_pkgs,
+            variant: None,
         })
     }
 
@@ -1163,11 +1359,9 @@ fn ensure_bootable_fhs_layout(rootfs: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Generates zero-patch executable shims in `/usr/local/bin/<name>` inside the booted OS
-/// that run each cross-distro binary via its own embedded dynamic linker under `/graft/apps/<hash>`,
-/// preserving Wayland/X11/IME/DBus environment for GUI apps as well as CLI pipelines!
 /// Installs `/usr/local/bin` shims for an isolated app embedded at `<apps_root>/<app_hash>`
-/// (`/graft/apps` in GraftOS images, `/opt/graft/apps` for `graft-os adopt`).
+/// (`/graft/apps` in GraftOS images, `/opt/graft/apps` for `graft-os adopt`) via the unified
+/// `graft::runtime::launch` renderer.
 pub(crate) fn install_in_os_shims(
     os_rootfs: &Path,
     embedded_dir: &Path,
@@ -1185,119 +1379,14 @@ pub(crate) fn install_in_os_shims_at(
     only: Option<&[String]>,
 ) -> Result<Vec<String>, String> {
     let app_prefix = format!("{}/{}", apps_root, app_hash);
-    // Every graft rootfs has an (empty) `nix/store` mount point; only a populated one is a Nix closure.
-    let is_nix = fs::read_dir(embedded_dir.join("nix/store"))
-        .map(|mut rd| rd.next().is_some())
-        .unwrap_or(false);
-    if is_nix {
-        return install_nix_app_shims(os_rootfs, embedded_dir, &app_prefix, only);
-    }
-    let loader_rel = find_relative_loader(embedded_dir).ok_or_else(|| {
-        format!(
-            "no dynamic loader found inside isolated app {}",
-            embedded_dir.display()
-        )
-    })?;
-
-    let lib_paths = collect_relative_lib_dirs(embedded_dir, &app_prefix);
     let shim_dir = os_rootfs.join("usr/local/bin");
-    fs::create_dir_all(&shim_dir).map_err(|e| format!("mkdir /usr/local/bin: {}", e))?;
-
-    let mut exposed = Vec::new();
-    for bin_sub in ["usr/bin", "bin"] {
-        let dir = embedded_dir.join(bin_sub);
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if matches!(name.as_str(), "sh" | "ash" | "busybox" | "ldd") {
-                    continue;
-                }
-                if let Some(allow) = only {
-                    if !allow.iter().any(|a| a == &name) {
-                        continue;
-                    }
-                }
-                if exposed.contains(&name) {
-                    continue;
-                }
-                let is_elf = fs::read(entry.path())
-                    .map(|b| b.len() >= 4 && &b[..4] == b"\x7fELF")
-                    .unwrap_or(false);
-                if !is_elf {
-                    continue;
-                }
-                let shim_path = shim_dir.join(&name);
-                let script = format!(
-                    "#!/bin/sh\n\
-                     export XDG_DATA_DIRS=\"${{XDG_DATA_DIRS:-/usr/local/share:/usr/share}}:{app_prefix}/usr/share\"\n\
-                     exec '{app_prefix}/{loader_rel}' --argv0 '{name}' --library-path '{lib_paths}' '{app_prefix}/{bin_sub}/{name}' \"$@\"\n",
-                    app_prefix = app_prefix,
-                    loader_rel = loader_rel,
-                    name = name,
-                    lib_paths = lib_paths,
-                    bin_sub = bin_sub
-                );
-                fsx::write(&shim_path, script)
-                    .map_err(|e| format!("write in-OS shim {}: {}", name, e))?;
-                let _ = fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755));
-                exposed.push(name);
-            }
-        }
-    }
-    exposed.sort();
-    Ok(exposed)
-}
-
-/// Shims for an isolated Nix closure (`registry.nix`). Nix binaries hardcode `/nix/store`
-/// paths, so each shim runs the store path directly when `/nix/store/<p>` exists (GraftOS images
-/// link the embedded closure there) and otherwise in a bwrap rooted at the embedded app.
-fn install_nix_app_shims(
-    os_rootfs: &Path,
-    embedded_dir: &Path,
-    app_prefix: &str,
-    only: Option<&[String]>,
-) -> Result<Vec<String>, String> {
-    let shim_dir = os_rootfs.join("usr/local/bin");
-    fs::create_dir_all(&shim_dir).map_err(|e| format!("mkdir /usr/local/bin: {}", e))?;
-    let mut exposed = Vec::new();
-    let Ok(entries) = fs::read_dir(embedded_dir.join("usr/bin")) else {
-        return Ok(exposed);
-    };
-    let mut entries: Vec<_> = entries.flatten().collect();
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if let Some(allow) = only {
-            if !allow.iter().any(|a| a == &name) {
-                continue;
-            }
-        }
-        // `usr/bin/<x>` -> `/nix/store/<p>/bin/<x>`
-        let Ok(target) = fs::read_link(entry.path()) else {
-            continue;
-        };
-        let target = target.to_string_lossy().to_string();
-        if !target.starts_with("/nix/store/") || exposed.contains(&name) {
-            continue;
-        }
-        let script = format!(
-            "#!/bin/sh\n\
-             P='{target}'\n\
-             if [ -x \"$P\" ]; then exec \"$P\" \"$@\"; fi\n\
-             D=\"$PWD\"\n\
-             exec bwrap --ro-bind '{app_prefix}' / --dev /dev --proc /proc --bind /tmp /tmp \
-             --ro-bind-try /etc /etc --ro-bind-try /run /run --ro-bind-try /sys /sys \
-             --bind-try \"$HOME\" \"$HOME\" --bind-try \"$D\" \"$D\" --chdir \"$D\" --die-with-parent \
-             \"$P\" \"$@\"\n",
-            target = target,
-            app_prefix = app_prefix,
-        );
-        let shim_path = shim_dir.join(&name);
-        fsx::write(&shim_path, script).map_err(|e| format!("write in-OS shim {}: {}", name, e))?;
-        let _ = fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755));
-        exposed.push(name);
-    }
-    Ok(exposed)
+    graft::runtime::launch::write_app_shims(
+        &shim_dir,
+        embedded_dir,
+        &[app_prefix],
+        only,
+        true,
+    )
 }
 
 /// Links an embedded Nix closure into the OS's own `/nix/store` (GraftOS images own their
@@ -1321,26 +1410,6 @@ pub(crate) fn link_nix_store_paths(os_rootfs: &Path, embedded_dir: &Path, app_pr
         .map_err(|e| format!("link /nix/store/{}: {}", name.to_string_lossy(), e))?;
     }
     Ok(())
-}
-
-fn find_relative_loader(app_root: &Path) -> Option<String> {
-    graft::runtime::find_loader_rel(app_root)
-}
-
-fn collect_relative_lib_dirs(app_root: &Path, prefix: &str) -> String {
-    let mut dirs = Vec::new();
-    for rel in [
-        "lib",
-        "usr/lib",
-        "lib64",
-        "lib/x86_64-linux-gnu",
-        "usr/lib/x86_64-linux-gnu",
-    ] {
-        if app_root.join(rel).exists() {
-            dirs.push(format!("{}/{}", prefix, rel));
-        }
-    }
-    dirs.join(":")
 }
 
 /// `/etc/hosts` with localhost entries and `127.0.1.1 <hostname>` unless the name already resolves.
@@ -1597,6 +1666,41 @@ mod tests {
         assert!(out.contains("TryExec=/usr/local/bin/sway\n"));
         assert!(out.contains("ExecStart=/usr/bin/other\n"), "unexposed binaries untouched");
         assert!(out.contains("Name=Sway\n"));
+    }
+
+    #[test]
+    fn in_os_shims_delegate_to_unified_launcher_with_ssl_and_no_xdg_leak() {
+        let root = tmpdir("in-os-shims");
+        let os_rootfs = root.join("os");
+        let embedded = os_rootfs.join("graft/apps/abc123");
+        fs::create_dir_all(embedded.join("usr/bin")).unwrap();
+        fs::create_dir_all(embedded.join("lib")).unwrap();
+        fs::create_dir_all(embedded.join("etc/ssl/certs")).unwrap();
+        let mut fake_dyn = vec![0u8; 128];
+        fake_dyn[0..4].copy_from_slice(b"\x7fELF");
+        fake_dyn[4] = 2;
+        fake_dyn[5] = 1;
+        fake_dyn[32..40].copy_from_slice(&64u64.to_le_bytes());
+        fake_dyn[54..56].copy_from_slice(&56u16.to_le_bytes());
+        fake_dyn[56..58].copy_from_slice(&1u16.to_le_bytes());
+        fake_dyn[64..68].copy_from_slice(&3u32.to_le_bytes());
+        let mut fake_loader = fake_dyn.clone();
+        fake_loader[64..68].copy_from_slice(&1u32.to_le_bytes());
+        fs::write(embedded.join("lib/ld-musl-x86_64.so.1"), &fake_loader).unwrap();
+        fs::write(embedded.join("usr/bin/curl"), &fake_dyn).unwrap();
+        fs::write(embedded.join("etc/ssl/certs/ca-certificates.crt"), b"CA").unwrap();
+
+        let exposed =
+            install_in_os_shims(&os_rootfs, &embedded, "abc123", Some(&["curl".to_string()]))
+                .unwrap();
+        assert_eq!(exposed, vec!["curl"]);
+
+        let shim = fs::read_to_string(os_rootfs.join("usr/local/bin/curl")).unwrap();
+        assert!(shim.contains("SSL_CERT_FILE=\"$R/etc/ssl/certs/ca-certificates.crt\""), "{}", shim);
+        assert!(shim.contains("R='/graft/apps/abc123'"), "{}", shim);
+        assert!(!shim.contains("XDG_DATA_DIRS"), "Loader shim must not leak XDG_DATA_DIRS: {}", shim);
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

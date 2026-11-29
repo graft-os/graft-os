@@ -152,6 +152,42 @@ pub fn validate_system(spec: &SystemSpec) -> Report {
         );
     }
 
+    // Warn when headless system services point at a `sandbox(...)` GUI app or when sandbox options conflict.
+    let sandbox_primaries: Vec<&str> = spec
+        .apps
+        .iter()
+        .filter(|a| a.is_sandbox())
+        .filter_map(|a| a.primary_pkg.as_deref())
+        .collect();
+    for app in &spec.apps {
+        if let Some(opts) = app.sandbox_options() {
+            if !opts.host_shell && !opts.host_shell_args.is_empty() {
+                r.warn(
+                    &["apps"],
+                    format!(
+                        "sandbox app '{}' sets `host_shell_args` but `host_shell = false`; `host_shell_args` will be ignored",
+                        app.primary_pkg.as_deref().unwrap_or("app")
+                    ),
+                );
+            }
+        }
+    }
+    if !sandbox_primaries.is_empty() {
+        for (svc_name, svc) in &spec.services {
+            let first_tok = svc.exec.split_whitespace().next().unwrap_or("");
+            let bin = first_tok.rsplit('/').next().unwrap_or(first_tok);
+            if sandbox_primaries.iter().any(|p| *p == bin) {
+                r.warn(
+                    &["services", svc_name, "exec"],
+                    format!(
+                        "services.{}: exec '{}' references sandbox(...) app '{}'; system services run headless without a Wayland/X11 session",
+                        svc_name, svc.exec, bin
+                    ),
+                );
+            }
+        }
+    }
+
     r
 }
 

@@ -1,0 +1,17 @@
+-- Declarative terminal presets for `sandbox(...)` with `host_shell = true`.
+-- App-specific shell invocation flags stay in `.graft` configs instead of being hardcoded in Rust.
+
+let ghostty_opts = {
+  host_shell      = true,
+  host_shell_args = [ "--command={}" ],
+}
+
+let alacritty_opts = {
+  host_shell      = true,
+  host_shell_args = [ "-e", "{}" ],
+}
+
+let foot_opts = {
+  host_shell      = true,
+  host_shell_args = [ "{}" ],
+}

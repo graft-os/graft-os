@@ -57,12 +57,18 @@ fn default_init_mode() -> String {
     "posix".to_string()
 }
 
+fn default_app_mode() -> String {
+    "isolate".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IsolatedAppRecord {
     pub domain: String,
     pub primary_pkg: String,
     pub env_hash: String,
     pub exposed_bins: Vec<String>,
+    #[serde(default = "default_app_mode")]
+    pub mode: String,
 }
 
 #[derive(Debug, Clone)]
@@ -307,7 +313,7 @@ pub fn render_diff(a: &GenerationManifest, b: &GenerationManifest) -> String {
     let apps = |m: &GenerationManifest| -> Vec<String> {
         m.isolated_apps
             .iter()
-            .map(|x| format!("{}:{}", x.domain, x.primary_pkg))
+            .map(|x| format!("{}({}:{})", x.mode, x.domain, x.primary_pkg))
             .collect()
     };
     let (apps_a, apps_b) = (apps(a), apps(b));

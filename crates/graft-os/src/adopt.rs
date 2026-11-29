@@ -18,6 +18,7 @@
 //! back are reported as drift instead of being silently overwritten. Generations live under
 //! `<root>/var/lib/graft-os/adopt` and support `rollback` and `release` (hand everything back).
 
+use crate::fsx;
 use crate::image::{self, BuildSystemOptions, EnvResolver};
 use crate::services::{self, CompiledService};
 use crate::systemd;
@@ -163,33 +164,164 @@ pub fn render(spec: &SystemSpec, stage: &Path, opts: &AdoptOptions) -> Result<Re
         ));
     }
 
-    // Isolated apps and builds need the CAS.
+    // Isolated & sandboxed apps and builds need the CAS.
+    let any_sandbox = spec.apps.iter().any(|a| a.is_sandbox());
+    let any_host_shell = spec
+        .apps
+        .iter()
+        .any(|a| a.sandbox_options().is_some_and(|o| o.host_shell));
     let mut exposed_bins = Vec::new();
     if !spec.apps.is_empty() || !spec.builds.is_empty() {
         let cas = Store::open(Store::default_root())?;
         let bopts = BuildSystemOptions {
             base_dir: opts.base_dir.clone(),
             init_bin: None,
+            exec_bin: None,
             refresh: opts.refresh,
             skip_kernel: true,
             lock: None,
         };
+        if any_sandbox {
+            let exec_src = graft::runtime::sandbox::find_graft_exec_binary(None).ok_or_else(|| {
+                "`graft-exec` binary is required when `sandbox(...)` apps are declared in `adopt`.\n\
+                 Build it with `cargo build --release -p graft-exec`."
+                    .to_string()
+            })?;
+            let exec_dst = stage.join("opt/graft/bin/graft-exec");
+            if let Some(parent) = exec_dst.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("mkdir /opt/graft/bin: {}", e))?;
+            }
+            fs::copy(&exec_src, &exec_dst)
+                .map_err(|e| format!("install /opt/graft/bin/graft-exec: {}", e))?;
+            let _ = fs::set_permissions(&exec_dst, fs::Permissions::from_mode(0o755));
+
+            let sysctl_p = stage.join("etc/sysctl.d/90-graft-userns.conf");
+            if let Some(parent) = sysctl_p.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            fsx::write(&sysctl_p, graft::runtime::sandbox::render_userns_sysctl())
+                .map_err(|e| format!("write 90-graft-userns.conf: {}", e))?;
+            let aa_p = stage.join("etc/apparmor.d/graft-bwrap");
+            if let Some(parent) = aa_p.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            fsx::write(&aa_p, graft::runtime::sandbox::render_bwrap_apparmor_profile())
+                .map_err(|e| format!("write apparmor graft-bwrap: {}", e))?;
+        }
+        if any_host_shell {
+            let unit_dir = stage.join("usr/lib/systemd/user");
+            fs::create_dir_all(&unit_dir).map_err(|e| format!("mkdir systemd user dir: {}", e))?;
+            fsx::write(
+                unit_dir.join("graft-hostd.socket"),
+                graft::runtime::sandbox::render_hostd_systemd_socket(),
+            )
+            .map_err(|e| format!("write graft-hostd.socket: {}", e))?;
+            fsx::write(
+                unit_dir.join("graft-hostd.service"),
+                graft::runtime::sandbox::render_hostd_systemd_service("/opt/graft/bin/graft-exec"),
+            )
+            .map_err(|e| format!("write graft-hostd.service: {}", e))?;
+            let wants = stage.join("etc/systemd/user/sockets.target.wants");
+            fs::create_dir_all(&wants).map_err(|e| format!("mkdir sockets.target.wants: {}", e))?;
+            let link = wants.join("graft-hostd.socket");
+            if link.symlink_metadata().is_ok() {
+                let _ = fs::remove_file(&link);
+            }
+            symlink("/usr/lib/systemd/user/graft-hostd.socket", &link)
+                .map_err(|e| format!("enable graft-hostd.socket: {}", e))?;
+        }
+
         let mut resolver = EnvResolver::new(&cas, &bopts);
         let apps_abs = format!("/{}", APPS_ROOT);
+        let host_graphics_domain = graft::registry::solver::detect_host_graphics_domain();
         for (idx, app) in spec.apps.iter().enumerate() {
             let primary = app.primary_pkg.clone().unwrap_or_else(|| format!("app-{}", idx));
-            let locked = resolver.env(&format!("app-{}-{}", idx, primary), &app.env)?;
-            let (hash, rootfs) = cas.materialize_fhs_env(&locked.domain, &locked.packages)?;
-            let embedded = stage.join(APPS_ROOT).join(&hash);
-            image::copy_rootfs_into_staging(&rootfs, &embedded)?;
+            let key = format!("app-{}-{}", idx, primary);
+            let locked = if let Some(sopts) = app.sandbox_options() {
+                resolver.sandbox_env(
+                    &key,
+                    &app.env,
+                    sopts,
+                    spec.input_method.as_deref(),
+                    &spec.vars,
+                )?
+            } else {
+                resolver.env(&key, &app.env)?
+            };
+            if !app.is_sandbox()
+                && !graft::registry::solver::domain_matches_host_graphics(
+                    &locked.domain,
+                    host_graphics_domain.as_deref(),
+                )
+            {
+                let gui_pkgs = graft::registry::solver::detect_gui_or_gpu_packages(
+                    locked.packages.iter().map(|p| &p.name),
+                );
+                if !gui_pkgs.is_empty() {
+                    return Err(format!(
+                        "adopt app '{}' ({}) uses `isolate(...)` across host graphics domain ({}) and pulls GUI/GPU libraries ({}).\n\
+                         Use `sandbox(...)` instead of `isolate(...)` so it runs inside a canonical FHS namespace.",
+                        primary,
+                        locked.domain,
+                        host_graphics_domain.as_deref().unwrap_or("unknown"),
+                        gui_pkgs.join(", ")
+                    ));
+                }
+            }
+            let (base_hash, base_rootfs) =
+                cas.materialize_fhs_env(&locked.domain, &locked.packages)?;
             let mut wanted: Vec<String> = Vec::new();
             for lp in &locked.packages {
                 if locked.roots.contains(&lp.name) {
                     wanted.extend(cas.list_package_bins(&lp.sha256));
                 }
             }
-            let bins = image::install_in_os_shims_at(stage, &embedded, &apps_abs, &hash, Some(&wanted))?;
-            image::install_app_desktop_assets(stage, &embedded, &bins)?;
+            let bins = if let Some(sopts) = app.sandbox_options() {
+                let (act_hash, act_rootfs) =
+                    graft::runtime::sandbox::materialize_activated_sandbox_rootfs(
+                        &cas.root,
+                        &base_hash,
+                        &base_rootfs,
+                    )?;
+                let embedded = stage.join(APPS_ROOT).join(&act_hash);
+                image::copy_rootfs_into_staging(&act_rootfs, &embedded)?;
+                let app_prefix = format!("{}/{}", apps_abs, act_hash);
+                let spec_dir_host = embedded.join(".graft-specs");
+                let spec_dir_runtime = format!("{}/.graft-specs", app_prefix);
+                let exposed = graft::runtime::sandbox::write_sandbox_shims(
+                    &stage.join("usr/local/bin"),
+                    &spec_dir_host,
+                    &spec_dir_runtime,
+                    &embedded,
+                    &[app_prefix],
+                    &[
+                        "/opt/graft/bin/graft-exec".to_string(),
+                        "graft-exec".to_string(),
+                    ],
+                    Some(&wanted),
+                    sopts,
+                    &[],
+                )?;
+                graft::runtime::sandbox::export_sandbox_assets(
+                    &stage.join("usr/local/share"),
+                    &embedded,
+                    "/usr/local/bin",
+                    &exposed,
+                )?;
+                exposed
+            } else {
+                let embedded = stage.join(APPS_ROOT).join(&base_hash);
+                image::copy_rootfs_into_staging(&base_rootfs, &embedded)?;
+                let exposed = image::install_in_os_shims_at(
+                    stage,
+                    &embedded,
+                    &apps_abs,
+                    &base_hash,
+                    Some(&wanted),
+                )?;
+                image::install_app_desktop_assets(stage, &embedded, &exposed)?;
+                exposed
+            };
             exposed_bins.extend(bins);
         }
         for b in &spec.builds {
@@ -742,13 +874,20 @@ fn missing_apt_packages(spec: &SystemSpec) -> Result<Vec<String>, String> {
         .filter(|l| l.ends_with(" installed"))
         .filter_map(|l| l.split(' ').next())
         .collect();
-    Ok(spec
+    let mut missing: Vec<String> = spec
         .base
         .packages
         .iter()
         .map(|p| graft::registry::strip_version_constraint(&p.name).replace('_', "-"))
         .filter(|n| !installed.contains(n.as_str()))
-        .collect())
+        .collect();
+    if spec.apps.iter().any(|a| a.is_sandbox())
+        && !installed.contains("bubblewrap")
+        && !missing.iter().any(|p| p == "bubblewrap")
+    {
+        missing.push("bubblewrap".to_string());
+    }
+    Ok(missing)
 }
 
 /// `graft-os adopt apply`.

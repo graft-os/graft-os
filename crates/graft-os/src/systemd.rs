@@ -777,6 +777,7 @@ mod tests {
             services: BTreeMap::new(),
             enable_units: vec!["gdm.service".into(), "NetworkManager.service".into()],
             user_units: vec!["pipewire.service".into()],
+            input_method: None,
         };
 
         install_system_configuration(&tmp, &spec, &[], 7, Some("6.12.0-amd64")).unwrap();
