@@ -81,7 +81,11 @@ enum Commands {
         lock: Option<PathBuf>,
     },
     /// List all built OS generations
-    Generations,
+    Generations {
+        /// Machine-readable output (id, current, host, rootstock, kernel, counts, created)
+        #[arg(long)]
+        json: bool,
+    },
     /// Atomically roll back to the previous (or specified) generation
     Rollback {
         /// Optional generation ID to roll back to
@@ -302,10 +306,36 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             print_built_summary(&built, true);
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Generations => {
+        Commands::Generations { json } => {
             let gen_store = GenerationStore::open(GenerationStore::default_root())?;
             let cur = gen_store.current_id();
             let gens = gen_store.list()?;
+            if json {
+                let rows: Vec<serde_json::Value> = gens
+                    .iter()
+                    .map(|m| {
+                        serde_json::json!({
+                            "id": m.id,
+                            "current": cur == Some(m.id),
+                            "created_unix": m.created_unix,
+                            "hostname": m.hostname,
+                            "rootstock": m.rootstock_domain,
+                            "init": m.init_mode,
+                            "kernel": m.kernel_version,
+                            "packages": m.base_packages.len(),
+                            "isolated_apps": m.isolated_apps.len(),
+                            "services": m.services,
+                            "initramfs_sha256": m.initramfs_sha256,
+                            "initramfs_bytes": m.initramfs_bytes,
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             if gens.is_empty() {
                 println!("No GraftOS generations built yet. Run `graft-os switch systems/minimal-debian.graft`.");
                 return Ok(ExitCode::SUCCESS);
