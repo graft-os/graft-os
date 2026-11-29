@@ -363,7 +363,7 @@ dependencies = [
 [[package]]
 name = "graft"
 version = "0.2.0"
-source = "git+https://github.com/graft-os/graft.git?branch=main#e244922d14027849361c958ff03adebdb78a6dbb"
+source = "git+https://github.com/graft-os/graft.git?branch=main#5163b2cdaf05830556f2a1085b804a08da214b48"
 dependencies = [
  "clap",
  "flate2",

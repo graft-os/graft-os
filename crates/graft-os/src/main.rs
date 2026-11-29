@@ -221,25 +221,16 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     for (name, v) in &output.bindings {
                         if let Value::System(spec) = v {
                             let report = validate::validate_system(spec);
-                            if github {
-                                for e in &report.errors {
-                                    println!(
-                                        "::error file={},title=graft-os validation::system `{}`: {}",
-                                        filename,
-                                        name,
-                                        e.replace('%', "%25").replace('\n', "%0A")
-                                    );
-                                }
-                                for w in &report.warnings {
-                                    println!(
-                                        "::warning file={},title=graft-os validation::system `{}`: {}",
-                                        filename,
-                                        name,
-                                        w.replace('%', "%25").replace('\n', "%0A")
-                                    );
+                            if github || !report.is_ok() || !report.warnings.is_empty() {
+                                for line in render_report(name, &report, &filename, &src, github) {
+                                    if github {
+                                        println!("{}", line);
+                                    } else {
+                                        eprintln!("{}", line);
+                                    }
                                 }
                             } else {
-                                print_validation(name, &report);
+                                println!("OK: system `{}` passed offline validation.", name);
                             }
                             errors += report.errors.len();
                         }
@@ -715,14 +706,19 @@ fn eval_system(file: &Path, target: Option<&str>) -> Result<SystemSpec, String> 
         Value::System(spec) => spec,
         other => return Err(format!("expected System, found {}", other)),
     };
+    let binding = target.map(str::to_string).unwrap_or_else(|| {
+        output
+            .bindings
+            .iter()
+            .find(|(k, v)| k.as_str() == "default" || matches!(v, Value::System(_)))
+            .map(|(k, _)| k.clone())
+            .unwrap_or_else(|| "default".to_string())
+    });
     let report = validate::validate_system(&spec);
-    for w in &report.warnings {
-        eprintln!("warning: {}", w);
+    for line in render_report(&binding, &report, &filename, &src, false) {
+        eprintln!("{}", line);
     }
     if !report.is_ok() {
-        for e in &report.errors {
-            eprintln!("error: {}", e);
-        }
         return Err(format!(
             "{} system validation error(s) in {} (nothing was downloaded)",
             report.errors.len(),
@@ -766,16 +762,51 @@ fn print_plan_vs_current(spec: &SystemSpec, planned: &std::collections::BTreeMap
     }
 }
 
-fn print_validation(name: &str, report: &validate::Report) {
-    if report.is_ok() && report.warnings.is_empty() {
-        println!("OK: system `{}` passed offline validation.", name);
+/// Renders validation findings pointing at the offending key (`let <system> = system {
+/// ... services = { dns = ...`) with source excerpts, or as GitHub annotations.
+fn render_report(
+    system: &str,
+    report: &validate::Report,
+    filename: &str,
+    src: &str,
+    github: bool,
+) -> Vec<String> {
+    use graft::lang::span::{Diagnostic, DiagnosticKind};
+    let mut out = Vec::new();
+    let issues = report
+        .errors
+        .iter()
+        .map(|i| (true, i))
+        .chain(report.warnings.iter().map(|i| (false, i)));
+    for (is_error, issue) in issues {
+        let mut path: Vec<&str> = vec![system];
+        path.extend(issue.path.iter().map(String::as_str));
+        let message = format!("system `{}`: {}", system, issue.message);
+        let line = match lang::find_field_definition(src, &path) {
+            Some(span) => {
+                let d = Diagnostic::new(DiagnosticKind::ValidationError, message, span);
+                if github {
+                    d.to_github_annotation(filename, src)
+                } else {
+                    d.render(filename, src).trim_end().to_string()
+                }
+            }
+            None if github => format!(
+                "::error file={},title=graft-os validation error::{}",
+                filename,
+                message.replace('%', "%25").replace('\n', "%0A")
+            ),
+            None => format!("error[validation error]: {}\n  --> {}", message, filename),
+        };
+        out.push(if is_error {
+            line
+        } else if github {
+            line.replacen("::error", "::warning", 1)
+        } else {
+            line.replacen("error[", "warning[", 1)
+        });
     }
-    for w in &report.warnings {
-        eprintln!("warning: system `{}`: {}", name, w);
-    }
-    for e in &report.errors {
-        eprintln!("error: system `{}`: {}", name, e);
-    }
+    out
 }
 
 fn print_built_summary(built: &image::BuiltGeneration, switched: bool) {

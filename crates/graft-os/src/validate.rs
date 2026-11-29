@@ -8,15 +8,43 @@ use crate::services;
 use graft::lang::eval::SystemSpec;
 use std::collections::BTreeMap;
 
+/// One finding, with the record-key path it is about (`["services", "dns"]`) so the
+/// CLI can point at its definition in the source.
+#[derive(Debug, Clone)]
+pub struct Issue {
+    pub message: String,
+    pub path: Vec<String>,
+}
+
+impl std::fmt::Display for Issue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Report {
-    pub errors: Vec<String>,
-    pub warnings: Vec<String>,
+    pub errors: Vec<Issue>,
+    pub warnings: Vec<Issue>,
 }
 
 impl Report {
     pub fn is_ok(&self) -> bool {
         self.errors.is_empty()
+    }
+
+    fn err(&mut self, path: &[&str], message: String) {
+        self.errors.push(Issue {
+            message,
+            path: path.iter().map(|s| s.to_string()).collect(),
+        });
+    }
+
+    fn warn(&mut self, path: &[&str], message: String) {
+        self.warnings.push(Issue {
+            message,
+            path: path.iter().map(|s| s.to_string()).collect(),
+        });
     }
 }
 
@@ -24,27 +52,27 @@ pub fn validate_system(spec: &SystemSpec) -> Report {
     let mut r = Report::default();
 
     if !is_valid_hostname(&spec.hostname) {
-        r.errors.push(format!(
+        r.err(&["hostname"], format!(
             "hostname '{}' is not a valid RFC 1123 host name (1-63 chars of [a-zA-Z0-9-], not starting or ending with '-')",
             spec.hostname
         ));
     }
 
     if !matches!(spec.init.as_str(), "posix" | "graft-init" | "systemd") {
-        r.errors.push(format!(
+        r.err(&["init"], format!(
             "init = \"{}\" is unknown (expected \"posix\", \"graft-init\" or \"systemd\")",
             spec.init
         ));
     }
     if spec.init != "systemd" {
         if !spec.enable_units.is_empty() {
-            r.warnings.push(format!(
+            r.warn(&["enable_units"], format!(
                 "enable_units ({}) has no effect unless init = \"systemd\"",
                 spec.enable_units.join(", ")
             ));
         }
         if !spec.user_units.is_empty() {
-            r.warnings.push(format!(
+            r.warn(&["user_units"], format!(
                 "user_units ({}) has no effect unless init = \"systemd\"",
                 spec.user_units.join(", ")
             ));
@@ -52,22 +80,30 @@ pub fn validate_system(spec: &SystemSpec) -> Report {
     }
 
     if let Err(e) = services::compile_services(&spec.services) {
-        r.errors.push(format!("services: {}", e));
+        // Point at the first service the message names (`'x'` or the start of a cycle).
+        let named = spec
+            .services
+            .keys()
+            .find(|n| e.contains(&format!("'{}'", n)) || e.contains(&format!(": {} ->", n)));
+        match named {
+            Some(n) => r.err(&["services", n], format!("services: {}", e)),
+            None => r.err(&["services"], format!("services: {}", e)),
+        }
     }
     for (name, svc) in &spec.services {
         // Names become file names (/etc/graft/services/<name>.sh, /run/graft-sv/<name>.*).
         if !is_valid_service_name(name) {
-            r.errors.push(format!(
+            r.err(&["services", name], format!(
                 "services.\"{}\": service names must match [A-Za-z0-9_][A-Za-z0-9_.@-]* (they become file names)",
                 name
             ));
         }
         if svc.exec.trim().is_empty() {
-            r.errors.push(format!("services.{}: `exec` is empty", name));
+            r.err(&["services", name, "exec"], format!("services.{}: `exec` is empty", name));
         }
         // services.list is a `|`-separated, line-oriented table.
         if svc.description.contains(['|', '\n', '\r']) {
-            r.errors.push(format!(
+            r.err(&["services", name, "description"], format!(
                 "services.{}: description must not contain '|' or line breaks",
                 name
             ));
@@ -76,7 +112,7 @@ pub fn validate_system(spec: &SystemSpec) -> Report {
 
     for path in spec.files.keys() {
         if !is_safe_absolute_path(path) {
-            r.errors.push(format!(
+            r.err(&["files", path], format!(
                 "files.\"{}\": paths must be absolute and must not contain '.', '..' or empty components",
                 path
             ));
@@ -85,7 +121,7 @@ pub fn validate_system(spec: &SystemSpec) -> Report {
 
     for key in spec.vars.keys() {
         if !is_shell_identifier(key) {
-            r.errors.push(format!(
+            r.err(&["vars", key], format!(
                 "vars.{}: not a valid environment variable name ([A-Za-z_][A-Za-z0-9_]*), it would break /etc/profile.d",
                 key
             ));
@@ -96,20 +132,21 @@ pub fn validate_system(spec: &SystemSpec) -> Report {
 
     for (mountpoint, fs) in &spec.filesystems {
         if !is_safe_absolute_path(mountpoint) && mountpoint != "/" {
-            r.errors.push(format!(
+            r.err(&["filesystems", mountpoint], format!(
                 "filesystems.\"{}\": mountpoint must be an absolute path",
                 mountpoint
             ));
         }
         if fs.device.trim().is_empty() {
-            r.errors.push(format!("filesystems.\"{}\": `device` is empty", mountpoint));
+            r.err(&["filesystems", mountpoint, "device"], format!("filesystems.\"{}\": `device` is empty", mountpoint));
         }
         if fs.fs_type.trim().is_empty() {
-            r.errors.push(format!("filesystems.\"{}\": `fsType` is empty", mountpoint));
+            r.err(&["filesystems", mountpoint, "fsType"], format!("filesystems.\"{}\": `fsType` is empty", mountpoint));
         }
     }
     if !spec.filesystems.is_empty() && !spec.filesystems.contains_key("/") {
-        r.warnings.push(
+        r.warn(
+            &["filesystems"],
             "filesystems declares mounts but no \"/\" entry: the root device must come from the kernel command line"
                 .to_string(),
         );
@@ -122,30 +159,30 @@ fn validate_users(spec: &SystemSpec, r: &mut Report) {
     let mut uids: BTreeMap<u32, &str> = BTreeMap::new();
     for (name, u) in &spec.users {
         if !is_valid_username(name) {
-            r.errors.push(format!(
+            r.err(&["users", name], format!(
                 "users.{}: not a valid user name (lowercase [a-z_][a-z0-9_-]*, at most 32 chars)",
                 name
             ));
         }
         if let Some(uid) = u.uid {
             if uid == 0 && name != "root" {
-                r.errors.push(format!("users.{}: uid 0 is reserved for root", name));
+                r.err(&["users", name, "uid"], format!("users.{}: uid 0 is reserved for root", name));
             }
             if let Some(other) = uids.insert(uid, name) {
-                r.errors.push(format!(
+                r.err(&["users", name, "uid"], format!(
                     "users.{} and users.{} both declare uid {}",
                     other, name, uid
                 ));
             }
         }
         if !u.home.starts_with('/') {
-            r.errors.push(format!("users.{}: home '{}' must be an absolute path", name, u.home));
+            r.err(&["users", name, "home"], format!("users.{}: home '{}' must be an absolute path", name, u.home));
         }
         if !u.shell.starts_with('/') {
-            r.errors.push(format!("users.{}: shell '{}' must be an absolute path", name, u.shell));
+            r.err(&["users", name, "shell"], format!("users.{}: shell '{}' must be an absolute path", name, u.shell));
         }
         if u.password_hash.is_some() && u.initial_password.is_some() {
-            r.warnings.push(format!(
+            r.warn(&["users", name], format!(
                 "users.{}: both password_hash and initial_password are set; password_hash wins",
                 name
             ));
@@ -245,7 +282,7 @@ mod tests {
             }"#,
         );
         let r = validate_system(&s);
-        let all = r.errors.join("\n");
+        let all = r.errors.iter().map(|e| e.message.clone()).collect::<Vec<_>>().join("\n");
         assert!(all.contains("hostname '-bad_host'"), "{}", all);
         assert!(all.contains("init = \"sytemd\""), "{}", all);
         assert!(all.contains("files.\"etc/relative\""), "{}", all);
@@ -263,7 +300,7 @@ mod tests {
                 services = { "../evil" = { exec = "x", description = "a|b" } },
             }"#,
         );
-        let all = validate_system(&s).errors.join("\n");
+        let all = validate_system(&s).errors.iter().map(|e| e.message.clone()).collect::<Vec<_>>().join("\n");
         assert!(all.contains("services.\"../evil\": service names must match"), "{}", all);
         assert!(all.contains("description must not contain '|'"), "{}", all);
     }
