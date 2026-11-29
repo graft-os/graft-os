@@ -231,6 +231,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             let mut indices = std::collections::BTreeMap::new();
             let mut failed = false;
             let mut total_bytes = 0u64;
+            let mut planned_rootstock: Option<std::collections::BTreeMap<String, String>> = None;
             for (key, env) in envs {
                 let dkey = env.domain.to_string();
                 if !indices.contains_key(&dkey) {
@@ -251,6 +252,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     Ok(g) => {
                         let bytes: u64 = g.packages.iter().map(|p| p.size).sum();
                         total_bytes += bytes;
+                        if key == "rootstock" {
+                            planned_rootstock = Some(
+                                g.packages
+                                    .iter()
+                                    .map(|p| (p.name.clone(), p.version.clone()))
+                                    .collect(),
+                            );
+                        }
                         println!(
                             "  {:<28} {:<22} {:>4} pkgs  {:>8.1} MB",
                             key,
@@ -266,6 +275,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 }
             }
             println!("  total download (upper bound): {:.1} MB", total_bytes as f64 / 1048576.0);
+            if let Some(planned) = planned_rootstock {
+                print_plan_vs_current(&spec, &planned);
+            }
             Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
         }
         Commands::Build {
@@ -612,6 +624,40 @@ fn eval_system(file: &Path, target: Option<&str>) -> Result<SystemSpec, String> 
         ));
     }
     Ok(spec)
+}
+
+/// Compares a planned Rootstock closure with the current generation (like `nvd diff`).
+fn print_plan_vs_current(spec: &SystemSpec, planned: &std::collections::BTreeMap<String, String>) {
+    let Ok(store) = GenerationStore::open(GenerationStore::default_root()) else {
+        return;
+    };
+    let Some(cur) = store.current_id().and_then(|id| store.load_manifest(id).ok()) else {
+        println!("  (no current generation to compare against)");
+        return;
+    };
+    println!();
+    println!("Changes vs current generation #{} ({}):", cur.id, cur.hostname);
+    let mut any = false;
+    if cur.hostname != spec.hostname {
+        println!("  hostname : {} -> {}", cur.hostname, spec.hostname);
+        any = true;
+    }
+    if cur.rootstock_domain != spec.base.domain.to_string() {
+        println!("  rootstock: {} -> {}", cur.rootstock_domain, spec.base.domain);
+        any = true;
+    }
+    if cur.init_mode != spec.init {
+        println!("  init     : {} -> {}", cur.init_mode, spec.init);
+        any = true;
+    }
+    let pkgs = generations::render_package_changes("rootstock packages", &cur.base_packages, planned);
+    if !pkgs.is_empty() {
+        print!("{}", pkgs);
+        any = true;
+    }
+    if !any {
+        println!("  rootstock packages unchanged");
+    }
 }
 
 fn print_validation(name: &str, report: &validate::Report) {

@@ -224,6 +224,52 @@ fn set_diff<'a>(
     out
 }
 
+/// `+ name ver` / `- name ver` / `~ name old -> new` lines between two name -> version maps.
+pub fn package_changes(
+    a: &BTreeMap<String, String>,
+    b: &BTreeMap<String, String>,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut changed = Vec::new();
+    for (k, vb) in b {
+        match a.get(k) {
+            None => added.push(format!("+ {} {}", k, vb)),
+            Some(va) if va != vb => changed.push(format!("~ {} {} -> {}", k, va, vb)),
+            _ => {}
+        }
+    }
+    for (k, va) in a {
+        if !b.contains_key(k) {
+            removed.push(format!("- {} {}", k, va));
+        }
+    }
+    (added, removed, changed)
+}
+
+/// Indented section listing [`package_changes`]; empty when nothing changed.
+pub fn render_package_changes(
+    label: &str,
+    a: &BTreeMap<String, String>,
+    b: &BTreeMap<String, String>,
+) -> String {
+    let (added, removed, changed) = package_changes(a, b);
+    if added.is_empty() && removed.is_empty() && changed.is_empty() {
+        return String::new();
+    }
+    let mut out = format!(
+        "  {} ({} added, {} removed, {} changed):\n",
+        label,
+        added.len(),
+        removed.len(),
+        changed.len()
+    );
+    for line in added.into_iter().chain(removed).chain(changed) {
+        out.push_str(&format!("    {}\n", line));
+    }
+    out
+}
+
 pub fn render_diff(a: &GenerationManifest, b: &GenerationManifest) -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -252,32 +298,11 @@ pub fn render_diff(a: &GenerationManifest, b: &GenerationManifest) -> String {
         short_hash(&b.initramfs_sha256, 12).to_string(),
     );
 
-    let mut added = Vec::new();
-    let mut removed = Vec::new();
-    let mut changed = Vec::new();
-    for (k, vb) in &b.base_packages {
-        match a.base_packages.get(k) {
-            None => added.push(format!("+ {} {}", k, vb)),
-            Some(va) if va != vb => changed.push(format!("~ {} {} -> {}", k, va, vb)),
-            _ => {}
-        }
-    }
-    for (k, va) in &a.base_packages {
-        if !b.base_packages.contains_key(k) {
-            removed.push(format!("- {} {}", k, va));
-        }
-    }
-    if !added.is_empty() || !removed.is_empty() || !changed.is_empty() {
-        out.push_str(&format!(
-            "  base packages ({} added, {} removed, {} changed):\n",
-            added.len(),
-            removed.len(),
-            changed.len()
-        ));
-        for line in added.into_iter().chain(removed).chain(changed) {
-            out.push_str(&format!("    {}\n", line));
-        }
-    }
+    out.push_str(&render_package_changes(
+        "base packages",
+        &a.base_packages,
+        &b.base_packages,
+    ));
 
     let apps = |m: &GenerationManifest| -> Vec<String> {
         m.isolated_apps

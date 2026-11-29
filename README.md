@@ -20,7 +20,7 @@
 - **Build-time activation (no dpkg)**: every package's `postinst` is replayed in a throwaway `bwrap` overlay to harvest `update-alternatives` (`vi`, `awk`, `editor`, ...); `depmod`, `ldconfig`, `locale-gen`, `systemd-sysusers`, GSettings/icon/font/MIME caches and CA bundles run in a second overlay whose result is merged into the generation. Debian `Essential: yes` packages are always part of a Debian Rootstock.
 - **Accounts**: Debian `base-passwd` master files + collision-free service accounts; `password_hash` (enforced) or `initial_password` (hashed at build time with SHA-512 crypt, only applied while no password exists on the target).
 - **Small Stage-1 initrd**: only the requested modules + their `modules.dep`/softdep closure (decompressed for busybox `modprobe`).
-- **Reproducible rebuilds**: `graft-os switch --lock ~/.graft-os/generations/<N>/graft.lock` replays exactly that generation's packages; `graft-os plan` resolves everything without downloading.
+- **Reproducible rebuilds**: `graft-os switch --lock ~/.graft-os/generations/<N>/graft.lock` replays exactly that generation's packages; `graft-os plan` resolves everything without downloading and diffs the planned Rootstock closure against the current generation (`+`/`-`/`~ old -> new`).
 
 ---
 
@@ -42,7 +42,8 @@ cargo run -p graft-os -- diff 1 2
 cargo run -p graft-os -- iso --bootloader grub -o graftos-grub.iso
 cargo run -p graft-os -- iso --bootloader efi-stub -o graftos-efistub.iso
 
-# 4b. Dry-run: resolve every environment (solver errors, download size) without fetching
+# 4b. Dry-run: resolve every environment (solver errors, download size) without fetching,
+#     then show added/removed/upgraded Rootstock packages vs the current generation
 cargo run -p graft-os -- plan systems/nixos-port.example.graft
 
 # 4c. Deploy into a fresh Btrfs subvolume (as root) and make it the boot default
