@@ -45,7 +45,6 @@ timeout 40 bwrap \
   "${HOST[@]}" \
   --ro-bind "$WORK/bin" /bin \
   --ro-bind "$PWD/target/debug/graft-init" /init \
-  --dir /usr/local/bin --ro-bind "$WORK/bin" /usr/local/bin \
   --dir /etc --bind "$WORK/etc-graft" /etc/graft \
   --bind "$WORK/log" /var/log/graft \
   --dev /dev --proc /proc --tmpfs /run --tmpfs /tmp \
