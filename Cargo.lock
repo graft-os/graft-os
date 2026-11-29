@@ -593,7 +593,7 @@ dependencies = [
 [[package]]
 name = "graft"
 version = "0.2.0"
-source = "git+https://github.com/graft-os/graft.git?branch=main#f3dc3d6804e23e92f5e28f784f0ae78b35588ad4"
+source = "git+https://github.com/graft-os/graft.git?branch=main#626192591c167f19dbbc1d077f8b349c97cec533"
 dependencies = [
  "clap",
  "ed25519-dalek",

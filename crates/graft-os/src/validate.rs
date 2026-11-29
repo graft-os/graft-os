@@ -176,7 +176,7 @@ pub fn validate_system(spec: &SystemSpec) -> Report {
         for (svc_name, svc) in &spec.services {
             let first_tok = svc.exec.split_whitespace().next().unwrap_or("");
             let bin = first_tok.rsplit('/').next().unwrap_or(first_tok);
-            if sandbox_primaries.iter().any(|p| *p == bin) {
+            if sandbox_primaries.contains(&bin) {
                 r.warn(
                     &["services", svc_name, "exec"],
                     format!(
