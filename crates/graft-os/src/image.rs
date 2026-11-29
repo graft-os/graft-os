@@ -910,6 +910,14 @@ fn rewrite_exec_lines(content: &str, exposed: &[String]) -> String {
     out
 }
 
+/// A non-empty relative path with only normal components (no `..`, `.` or root).
+fn is_safe_relative_path(rel: &str) -> bool {
+    !rel.is_empty()
+        && Path::new(rel)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
 fn lookup_group_gid(rootfs: &Path, group: &str) -> Option<u64> {
     fs::read_to_string(rootfs.join("etc/group"))
         .ok()?
@@ -1206,7 +1214,7 @@ fn write_declarative_etc(
 
     for (path_str, content) in &spec.files {
         let rel = path_str.trim_start_matches('/');
-        if rel.is_empty() || rel.contains("..") {
+        if !is_safe_relative_path(rel) {
             return Err(format!("invalid declarative file path '{}'", path_str));
         }
         let target = rootfs.join(rel);
@@ -1341,4 +1349,122 @@ fn copy_into_root(src: &Path, dst: &Path, root: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use graft::lang::types::AbiDomain;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "graft-os-image-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn declarative_paths_reject_traversal_but_allow_dots_in_names() {
+        assert!(is_safe_relative_path("etc/foo.d/a..b.conf"));
+        assert!(!is_safe_relative_path(""));
+        assert!(!is_safe_relative_path("etc/../../root/.ssh"));
+        assert!(!is_safe_relative_path("./etc/x"));
+    }
+
+    #[test]
+    fn exec_lines_point_at_exposed_shims_only() {
+        let src = "[Desktop Entry]\nExec=/opt/app/bin/sway --debug\nTryExec=sway\nExecStart=/usr/bin/other\nName=Sway\n";
+        let out = rewrite_exec_lines(src, &["sway".to_string()]);
+        assert!(out.contains("Exec=/usr/local/bin/sway --debug\n"));
+        assert!(out.contains("TryExec=/usr/local/bin/sway\n"));
+        assert!(out.contains("ExecStart=/usr/bin/other\n"), "unexposed binaries untouched");
+        assert!(out.contains("Name=Sway\n"));
+    }
+
+    #[test]
+    fn group_gid_lookup_reads_etc_group() {
+        let root = tmpdir("group");
+        fs::create_dir_all(root.join("etc")).unwrap();
+        fs::write(root.join("etc/group"), "root:x:0:\nvideo:x:44:alice\n").unwrap();
+        assert_eq!(lookup_group_gid(&root, "video"), Some(44));
+        assert_eq!(lookup_group_gid(&root, "audio"), None);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn meta(name: &str, version: &str, depends: &[&str]) -> PackageMeta {
+        PackageMeta {
+            name: name.into(),
+            version: version.into(),
+            arch: "amd64".into(),
+            description: String::new(),
+            license: String::new(),
+            size: 0,
+            installed_size: 0,
+            upstream_checksum: String::new(),
+            download_url: String::new(),
+            depends: depends.iter().map(|d| d.to_string()).collect(),
+            recommends: Vec::new(),
+            provides: Vec::new(),
+            provider_priority: 0,
+            conflicts: Vec::new(),
+            essential: false,
+        }
+    }
+
+    #[test]
+    fn kernel_metapackage_resolves_to_real_image() {
+        let domain = AbiDomain {
+            provider: "debian".into(),
+            release: "trixie".into(),
+            arch: "x86_64".into(),
+        };
+        let mut idx = RegistryIndex::new(domain.clone());
+        idx.insert(meta("linux-image-amd64", "6.12.1", &["linux-image-6.12.1-amd64=6.12.1"]));
+        idx.insert(meta("linux-image-6.12.1-amd64", "6.12.1", &["kmod"]));
+        let kref = PkgRef {
+            domain: domain.clone(),
+            name: "linux-image-amd64".into(),
+            version_req: None,
+        };
+        assert_eq!(resolve_kernel_meta(&idx, &kref).unwrap().name, "linux-image-6.12.1-amd64");
+        let missing = PkgRef {
+            domain,
+            name: "linux-image-nope".into(),
+            version_req: None,
+        };
+        assert!(resolve_kernel_meta(&idx, &missing).is_err());
+    }
+
+    #[test]
+    fn copy_into_root_merges_through_usrmerge_symlinks_inside_root() {
+        let base = tmpdir("copy");
+        let dst = base.join("root");
+        fs::create_dir_all(dst.join("usr/bin")).unwrap();
+        symlink("usr/bin", dst.join("bin")).unwrap();
+        // A hostile absolute symlink must resolve inside the staging root, never on the host.
+        symlink("/etc", dst.join("etc-link")).unwrap();
+
+        let src = base.join("pkg");
+        fs::create_dir_all(src.join("bin")).unwrap();
+        fs::write(src.join("bin/tool"), "#!/bin/sh\n").unwrap();
+        fs::create_dir_all(src.join("etc-link")).unwrap();
+        fs::write(src.join("etc-link/evil"), "x").unwrap();
+        symlink("tool", src.join("bin/tool-alias")).unwrap();
+
+        copy_rootfs_into_staging(&src, &dst).unwrap();
+        assert!(dst.join("usr/bin/tool").is_file(), "merged into usr/bin");
+        assert!(dst.join("bin").symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(dst.join("usr/bin/tool-alias")).unwrap(), PathBuf::from("tool"));
+        assert!(!Path::new("/etc/evil").exists());
+        assert!(dst.join("etc/evil").is_file(), "absolute link target re-rooted");
+        let _ = fs::remove_dir_all(base);
+    }
 }
