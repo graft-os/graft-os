@@ -43,6 +43,10 @@ cargo run -p graft-os -- generations
 cargo run -p graft-os -- diff 1 2
 cargo run -p graft-os -- diff                # no IDs: previous -> current generation
 
+# 3a. CVE audit of a generation's locked packages (exit 1 on fixable >= --fail-on high)
+cargo run -p graft-os -- audit            # current generation
+cargo run -p graft-os -- audit 1 --min-severity high --json
+
 # 3b. Adopt an existing Debian/Ubuntu install instead of replacing it
 sudo graft-os adopt apply systems/adopt-debian.example.graft --dry-run
 sudo graft-os adopt apply systems/adopt-debian.example.graft --apt --restart

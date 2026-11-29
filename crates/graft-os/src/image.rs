@@ -832,6 +832,8 @@ impl<'a> EnvResolver<'a> {
                     provider_priority: 0,
                     conflicts: Vec::new(),
                     essential: false,
+                    source: None,
+                    source_version: None,
                 };
                 return Ok((meta, lp));
             }
@@ -1511,6 +1513,8 @@ mod tests {
             provider_priority: 0,
             conflicts: Vec::new(),
             essential: false,
+            source: None,
+            source_version: None,
         }
     }
 

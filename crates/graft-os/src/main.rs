@@ -235,6 +235,26 @@ enum Commands {
         #[arg(long)]
         set_default: bool,
     },
+    /// Report known vulnerabilities in a generation's locked packages (default: current)
+    Audit {
+        id: Option<u64>,
+        /// Hide findings below this severity (unknown, negligible, low, medium, high, critical)
+        #[arg(long, default_value = "low")]
+        min_severity: String,
+        /// Exit 1 when a fixable finding at or above this severity exists (`none` never fails)
+        #[arg(long, default_value = "high")]
+        fail_on: String,
+        /// Let `--fail-on` also count vulnerabilities without a fix
+        #[arg(long)]
+        strict: bool,
+        /// Only list vulnerabilities that already have a fixed version
+        #[arg(long)]
+        fixable: bool,
+        #[arg(long)]
+        refresh: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Manage an existing Debian/Ubuntu (or any systemd) install from a system file without
     /// replacing it: files, services, users, isolated apps; with generations and rollback
     Adopt {
@@ -413,6 +433,39 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             )?;
             print_built_summary(&built, false);
             Ok(ExitCode::SUCCESS)
+        }
+        Commands::Audit {
+            id,
+            min_severity,
+            fail_on,
+            strict,
+            fixable,
+            refresh,
+            json,
+        } => {
+            use graft::audit;
+            let gen_store = GenerationStore::open(GenerationStore::default_root())?;
+            let id = id
+                .or_else(|| gen_store.current_id())
+                .ok_or("no current generation (pass a generation id)")?;
+            let lock = gen_store.gen_dir(id).join("graft.lock");
+            let lf = graft::store::lockfile::Lockfile::load(&lock)?;
+            let store = Store::open(Store::default_root())?;
+            eprintln!("==> Auditing generation {} ({})", id, lock.display());
+            let pkgs = audit::packages_from_lockfile(&lf, &store.root, refresh);
+            let report = audit::audit(&pkgs, &store.root, refresh)?;
+            let failing = audit::print_report(
+                &report,
+                &audit::ReportOptions {
+                    min_severity: audit::parse_threshold("--min-severity", &min_severity)?
+                        .unwrap_or(audit::Severity::Unknown),
+                    fail_on: audit::parse_threshold("--fail-on", &fail_on)?,
+                    strict,
+                    fixable_only: fixable,
+                    json,
+                },
+            )?;
+            Ok(if failing { ExitCode::FAILURE } else { ExitCode::SUCCESS })
         }
         Commands::Adopt { action } => {
             let opts_for = |root: PathBuf, dry_run: bool, force: bool| adopt::AdoptOptions {
