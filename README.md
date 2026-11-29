@@ -51,6 +51,9 @@ sudo ./target/debug/graft-os deploy --root /mnt/@graft-gen-1 --esp /boot --subvo
 # 4d. VM smoke test: systemd disk rootfs through the Stage-1 initrd in QEMU
 nix shell nixpkgs#qemu_kvm nixpkgs#e2fsprogs -c tests/vm-test.sh
 
+# 4e. PID 1 smoke test without a VM (graft-init under bwrap: services, backoff, stop, poweroff)
+tests/init-smoke.sh
+
 # 5. Boot directly in QEMU (kernel+initrd)
 nix-shell -p qemu --run "$(cargo run -p graft-os -- qemu --dry-run)"
 ```
