@@ -168,7 +168,11 @@ start_svc() {
       return 1
     fi
   else
-    "$runner" >>"$LOG_DIR/$name.log" 2>&1 &
+    if command -v setsid >/dev/null 2>&1; then
+      setsid "$runner" >>"$LOG_DIR/$name.log" 2>&1 </dev/null &
+    else
+      "$runner" >>"$LOG_DIR/$name.log" 2>&1 </dev/null &
+    fi
     pid=$!
     echo "$pid" > "$RUN_DIR/$name.pid"
     echo "running" > "$RUN_DIR/$name.state"
@@ -177,12 +181,39 @@ start_svc() {
 
 stop_svc() {
   name="$1"
+  # Mark stopped *before* signalling so a supervisor does not restart it.
+  echo "stopped" > "$RUN_DIR/$name.state"
   if [ -f "$RUN_DIR/$name.pid" ]; then
     pid="$(cat "$RUN_DIR/$name.pid")"
-    kill "$pid" 2>/dev/null || true
+    kill -TERM -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
     rm -f "$RUN_DIR/$name.pid"
   fi
-  echo "stopped" > "$RUN_DIR/$name.state"
+}
+
+# Running under the Rust PID 1 (graft-init)? Then ask it, so services stay supervised.
+under_graft_init() {
+  [ -f "$RUN_DIR/.graft-init" ] && [ "$(cat "$RUN_DIR/.graft-init" 2>/dev/null)" = "1" ]
+}
+
+request() {
+  name="$1"
+  action="$2"
+  if [ ! -x "$SV_DIR/$name.sh" ]; then
+    echo "graft-ctl: unknown service '$name'" >&2
+    exit 1
+  fi
+  echo "$action" > "$RUN_DIR/$name.want"
+  kill -HUP 1
+}
+
+power() {
+  sig="$1"
+  fallback="$2"
+  if under_graft_init; then
+    kill "-$sig" 1
+  else
+    "$fallback" -f
+  fi
 }
 
 cmd="${1:-status}"
@@ -222,17 +253,20 @@ case "$cmd" in
     ;;
   start)
     name="${2:?usage: graft-ctl start <service>}"
+    if under_graft_init; then request "$name" start; echo "Requested start of $name"; exit 0; fi
     restart="$(awk -F'|' -v n="$name" '$1==n{print $3}' /etc/graft/services.list)"
     start_svc "$name" "${restart:-always}"
     echo "Started $name"
     ;;
   stop)
     name="${2:?usage: graft-ctl stop <service>}"
+    if under_graft_init; then request "$name" stop; echo "Requested stop of $name"; exit 0; fi
     stop_svc "$name"
     echo "Stopped $name"
     ;;
   restart)
     name="${2:?usage: graft-ctl restart <service>}"
+    if under_graft_init; then request "$name" restart; echo "Requested restart of $name"; exit 0; fi
     stop_svc "$name"
     restart="$(awk -F'|' -v n="$name" '$1==n{print $3}' /etc/graft/services.list)"
     start_svc "$name" "${restart:-always}"
@@ -240,10 +274,16 @@ case "$cmd" in
     ;;
   logs)
     name="${2:?usage: graft-ctl logs <service>}"
+    if [ "${3:-}" = "-f" ]; then
+      exec tail -f "$LOG_DIR/$name.log"
+    fi
     cat "$LOG_DIR/$name.log" 2>/dev/null || echo "(no logs for $name)"
     ;;
+  reboot) power TERM reboot ;;
+  poweroff) power USR2 poweroff ;;
+  halt) power USR1 halt ;;
   *)
-    echo "Usage: graft-ctl {status|list|boot|start|stop|restart|logs} [service]" >&2
+    echo "Usage: graft-ctl {status|list|boot|start|stop|restart|logs [-f]|reboot|poweroff|halt} [service]" >&2
     exit 1
     ;;
 esac

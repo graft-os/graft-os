@@ -11,6 +11,7 @@
 - **Zero World-Rebuilds**: Siphons prebuilt **Debian 13 (`trixie`)** kernel (`vmlinuz`) + glibc Rootstock directly into CAS.
 - **Cross-Distro Isolated Apps (`isolate(...)`)**: Embeds Alpine (`musl`) or Arch (`glibc`) binaries under `/graft/apps/<hash>` with `/usr/local/bin/<bin>` shims — zero `patchelf`, compile-time ABI safety.
 - **Declarative Service Manager (`services = { ... }`)**: Build-time topological dependency sorting (`after = [...]`) with cycle detection, Rust PID 1 supervision (`crates/graft-init`), and in-OS `graft-ctl {status|start|stop|restart|logs}`.
+- **Rust PID 1 (`graft-init`, optional via `--init-bin`)**: signal-driven supervisor with crash-loop backoff (5 instant restarts per 10s, then 1s→60s exponential, give up after 10 rounds), `graft-ctl start/stop/restart` routed through PID 1 so services stay supervised, process-group stop, console job control, and clean `graft-ctl reboot|poweroff|halt` (busybox-compatible signals: `TERM`/`INT` reboot, `USR1` halt, `USR2` poweroff).
 - **Pure-Rust Bootable UEFI ISO (`graft-os iso`)**: Builds spec-compliant **ISO9660 + El Torito (`0xEF`) + FAT32 ESP (`efiboot.img`)** without `xorriso` or `grub-mkrescue`:
   - `--bootloader grub` *(default)*: Siphons Debian Trixie's monolithic UEFI GRUB (`grub-efi-amd64-bin`) and generates a **multi-generation GRUB boot menu**!
   - `--bootloader efi-stub`: Direct Linux UEFI Stub boot (`vmlinuz` as `/EFI/BOOT/BOOTX64.EFI` + `startup.nsh`).
