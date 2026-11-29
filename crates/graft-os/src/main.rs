@@ -44,7 +44,8 @@ struct Cli {
 enum Commands {
     /// Statically type-check a system.graft definition (catches ABI domain mismatches before building!)
     Check {
-        file: PathBuf,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
         /// Output format: human (default) or github (Actions `::error` annotations)
         #[arg(long, value_enum, default_value = "human")]
         format: CheckFormat,
@@ -196,61 +197,18 @@ fn main() -> ExitCode {
 
 fn dispatch(cli: Cli) -> Result<ExitCode, String> {
     match cli.command {
-        Commands::Check { file, format } => {
-            let src = read_source(&file)?;
-            let filename = file.display().to_string();
-            let github = format == CheckFormat::Github;
-            match lang::check_all_file(&src, &file) {
-                Ok(types) => {
-                    if !github {
-                        println!("OK: {} passed static GraftOS type check.", filename);
-                        for (k, t) in types {
-                            println!("  {} : {}", k, t);
-                        }
-                    }
-                    // Evaluate every `system { ... }` binding and validate it offline.
-                    let (_, output) = match lang::check_and_eval_file(&src, &file) {
-                        Ok(o) => o,
-                        Err(d) if github => {
-                            println!("{}", d.to_github_annotation(&filename, &src));
-                            return Err(format!("evaluation failed in {}", filename));
-                        }
-                        Err(d) => return Err(d.render(&filename, &src)),
-                    };
-                    let mut errors = 0;
-                    for (name, v) in &output.bindings {
-                        if let Value::System(spec) = v {
-                            let report = validate::validate_system(spec);
-                            if github || !report.is_ok() || !report.warnings.is_empty() {
-                                for line in render_report(name, &report, &filename, &src, github) {
-                                    if github {
-                                        println!("{}", line);
-                                    } else {
-                                        eprintln!("{}", line);
-                                    }
-                                }
-                            } else {
-                                println!("OK: system `{}` passed offline validation.", name);
-                            }
-                            errors += report.errors.len();
-                        }
-                    }
-                    if errors > 0 {
-                        return Err(format!("{} system validation error(s) in {}", errors, filename));
-                    }
-                    Ok(ExitCode::SUCCESS)
-                }
-                Err(diags) => {
-                    for d in &diags {
-                        if github {
-                            println!("{}", d.to_github_annotation(&filename, &src));
-                        } else {
-                            eprintln!("{}", d.render(&filename, &src));
-                        }
-                    }
-                    Err(format!("{} error(s) in {}", diags.len(), filename))
+        Commands::Check { files, format } => {
+            let mut failed = 0;
+            for file in &files {
+                if let Err(e) = check_file(file, format) {
+                    eprintln!("error: {}", e);
+                    failed += 1;
                 }
             }
+            if failed > 0 {
+                return Err(format!("{} of {} file(s) failed", failed, files.len()));
+            }
+            Ok(ExitCode::SUCCESS)
         }
         Commands::Fmt { files, check, diff } => {
             let check = check || diff;
@@ -759,6 +717,64 @@ fn print_plan_vs_current(spec: &SystemSpec, planned: &std::collections::BTreeMap
     }
     if !any {
         println!("  rootstock packages unchanged");
+    }
+}
+
+/// Type-checks, evaluates and validates one system file.
+fn check_file(file: &Path, format: CheckFormat) -> Result<(), String> {
+    let src = read_source(file)?;
+    let filename = file.display().to_string();
+    let github = format == CheckFormat::Github;
+    match lang::check_all_file(&src, file) {
+        Ok(types) => {
+            if !github {
+                println!("OK: {} passed static GraftOS type check.", filename);
+                for (k, t) in types {
+                    println!("  {} : {}", k, t);
+                }
+            }
+            // Evaluate every `system { ... }` binding and validate it offline.
+            let (_, output) = match lang::check_and_eval_file(&src, file) {
+                Ok(o) => o,
+                Err(d) if github => {
+                    println!("{}", d.to_github_annotation(&filename, &src));
+                    return Err(format!("evaluation failed in {}", filename));
+                }
+                Err(d) => return Err(d.render(&filename, &src)),
+            };
+            let mut errors = 0;
+            for (name, v) in &output.bindings {
+                if let Value::System(spec) = v {
+                    let report = validate::validate_system(spec);
+                    if github || !report.is_ok() || !report.warnings.is_empty() {
+                        for line in render_report(name, &report, &filename, &src, github) {
+                            if github {
+                                println!("{}", line);
+                            } else {
+                                eprintln!("{}", line);
+                            }
+                        }
+                    } else {
+                        println!("OK: system `{}` passed offline validation.", name);
+                    }
+                    errors += report.errors.len();
+                }
+            }
+            if errors > 0 {
+                return Err(format!("{} system validation error(s) in {}", errors, filename));
+            }
+            Ok(())
+        }
+        Err(diags) => {
+            for d in &diags {
+                if github {
+                    println!("{}", d.to_github_annotation(&filename, &src));
+                } else {
+                    eprintln!("{}", d.render(&filename, &src));
+                }
+            }
+            Err(format!("{} error(s) in {}", diags.len(), filename))
+        }
     }
 }
 
