@@ -9,13 +9,14 @@
 ## Highlights
 
 - **Zero World-Rebuilds**: Siphons prebuilt **Debian 13 (`trixie`)** kernel (`vmlinuz`) + glibc Rootstock directly into CAS.
-- **Cross-Distro Isolated Apps (`isolate(...)`)**: Embeds Alpine (`musl`) or Arch (`glibc`) binaries under `/graft/apps/<hash>` with `/usr/local/bin/<bin>` shims — zero `patchelf`, compile-time ABI safety.
+- **Cross-Distro Isolated Apps (`isolate(...)`)**: Embeds Alpine (`musl`), Arch/CachyOS (`glibc`) or Nix (cache.nixos.org closures, linked at `/nix/store`) binaries under `/graft/apps/<hash>` with `/usr/local/bin/<bin>` shims — zero `patchelf`, compile-time ABI safety.
 - **Declarative Service Manager (`services = { ... }`)**: Build-time topological dependency sorting (`after = [...]`) with cycle detection, Rust PID 1 supervision (`crates/graft-init`), and in-OS `graft-ctl {status|start|stop|restart|logs}`.
 - **Rust PID 1 (`graft-init`, optional via `--init-bin`)**: signal-driven supervisor with crash-loop backoff (5 instant restarts per 10s, then 1s→60s exponential, give up after 10 rounds), `graft-ctl start/stop/restart` routed through PID 1 so services stay supervised, process-group stop, console job control, and clean `graft-ctl reboot|poweroff|halt` (busybox-compatible signals: `TERM`/`INT` reboot, `USR1` halt, `USR2` poweroff).
 - **Pure-Rust Bootable UEFI ISO (`graft-os iso`)**: Builds spec-compliant **ISO9660 + El Torito (`0xEF`) + FAT32 ESP (`efiboot.img`)** without `xorriso` or `grub-mkrescue`:
   - `--bootloader grub` *(default)*: Siphons Debian Trixie's monolithic UEFI GRUB (`grub-efi-amd64-bin`) and generates a **multi-generation GRUB boot menu**!
   - `--bootloader efi-stub`: Direct Linux UEFI Stub boot (`vmlinuz` as `/EFI/BOOT/BOOTX64.EFI` + `startup.nsh`).
 - **Offline system validation**: `graft-os check` (and the first step of `plan`/`build`/`switch`) evaluates every `system { ... }` and reports *all* semantic errors before anything is downloaded — service dependency cycles with the full path (`dns -> net -> dns`), unknown/disabled `after` targets, RFC 1123 hostnames, unknown `init` modes, unsafe `files` paths, invalid `vars` names, duplicate/reserved uids and relative home/shell paths.
+- **Adopt an existing machine (`graft-os adopt`)**: manage a running Debian/Ubuntu (or any systemd) install from the same `system { ... }` file *without reinstalling it*. graft-os owns only what is declared (files, `vars`, timezone/locale/hostname, `services` as `graft-<name>.service`, `enable_units`, `users`, isolated `apps` of any ABI domain incl. Nix under `/opt/graft/apps/<hash>`, `builds`); `--apt` installs missing `base` packages with the host's apt. Pre-existing files are backed up before being taken over and restored on `release`; edits made behind graft-os' back are reported as drift instead of being overwritten; every apply is a generation (`status`, `rollback`, `gc`, `release`).
 - **Atomic OS Generations**: `graft-os switch`, `graft-os generations`, `graft-os diff`, and `graft-os rollback [--esp /boot]` (also switches the systemd-boot default).
 - **Build-time activation (no dpkg)**: every package's `postinst` is replayed in a throwaway `bwrap` overlay to harvest `update-alternatives` (`vi`, `awk`, `editor`, ...); `depmod`, `ldconfig`, `locale-gen`, `systemd-sysusers`, GSettings/icon/font/MIME caches and CA bundles run in a second overlay whose result is merged into the generation. Debian `Essential: yes` packages are always part of a Debian Rootstock.
 - **Accounts**: Debian `base-passwd` master files + collision-free service accounts; `password_hash` (enforced) or `initial_password` (hashed at build time with SHA-512 crypt, only applied while no password exists on the target).
@@ -41,6 +42,14 @@ cargo run -p graft-os -- switch systems/workstation.graft
 cargo run -p graft-os -- generations
 cargo run -p graft-os -- diff 1 2
 cargo run -p graft-os -- diff                # no IDs: previous -> current generation
+
+# 3b. Adopt an existing Debian/Ubuntu install instead of replacing it
+sudo graft-os adopt apply systems/adopt-debian.example.graft --dry-run
+sudo graft-os adopt apply systems/adopt-debian.example.graft --apt --restart
+graft-os adopt status                      # generation, managed files, drift
+sudo graft-os adopt rollback               # previous generation's files/units/apps
+sudo graft-os adopt release                # remove everything managed, restore originals
+graft-os adopt apply systems/adopt-debian.example.graft --root /tmp/fake-root   # stage into a dir
 
 # 4. Build a bootable UEFI ISO (GRUB multi-generation menu OR direct Linux EFI Stub!)
 cargo run -p graft-os -- iso --bootloader grub -o graftos-grub.iso

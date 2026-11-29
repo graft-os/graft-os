@@ -166,6 +166,7 @@ fn fetch_debian_grub_efi(cas: &Store) -> Result<Vec<u8>, String> {
         provider: "debian".into(),
         release: "trixie".into(),
         arch: "x86_64".into(),
+        repos: Default::default(),
     };
     let index = registry::load_registry_index(&domain, &cas.root, false)?;
     let meta = index

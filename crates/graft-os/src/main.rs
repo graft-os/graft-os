@@ -1,3 +1,4 @@
+mod adopt;
 mod cpio;
 mod crypt;
 mod deploy;
@@ -38,6 +39,67 @@ use std::process::{Command, ExitCode};
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Subcommand)]
+enum AdoptAction {
+    /// Render the system file's managed state and reconcile the host with it
+    Apply {
+        /// System file (defaults to ./system.graft)
+        file: Option<PathBuf>,
+        #[arg(long)]
+        target: Option<String>,
+        /// Root to manage (default `/`, the running system; another directory only stages files)
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+        /// Show what would change without changing anything
+        #[arg(long)]
+        dry_run: bool,
+        /// Install missing Rootstock (`base`) packages with the host's apt
+        #[arg(long)]
+        apt: bool,
+        /// Overwrite managed files that were edited outside graft-os
+        #[arg(long)]
+        force: bool,
+        /// Restart services whose unit changed
+        #[arg(long)]
+        restart: bool,
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Show the adopted generation and any drift of managed files
+    Status {
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+    },
+    /// Re-apply an earlier adopted generation (default: the previous one)
+    Rollback {
+        id: Option<u64>,
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Delete undeclared app trees and old adopted generations (keeps the newest `--keep`)
+    Gc {
+        #[arg(long, default_value = "3")]
+        keep: usize,
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Stop managing the host: remove managed files and restore the originals
+    Release {
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -173,6 +235,12 @@ enum Commands {
         #[arg(long)]
         set_default: bool,
     },
+    /// Manage an existing Debian/Ubuntu (or any systemd) install from a system file without
+    /// replacing it: files, services, users, isolated apps; with generations and rollback
+    Adopt {
+        #[command(subcommand)]
+        action: AdoptAction,
+    },
     /// Garbage-collect old GraftOS generations while keeping the active + latest N generations
     Gc {
         /// Number of recent generations to retain
@@ -281,7 +349,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     );
                 }
                 let mut names: Vec<String> = env.packages.iter().map(|p| p.name.clone()).collect();
-                if key == "rootstock" && env.domain.provider == "debian" {
+                if key == "rootstock" && matches!(env.domain.provider.as_str(), "debian" | "ubuntu") {
                     for e in indices[&dkey].essential_packages() {
                         if !names.contains(&e) {
                             names.push(e);
@@ -344,6 +412,55 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 },
             )?;
             print_built_summary(&built, false);
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Adopt { action } => {
+            let opts_for = |root: PathBuf, dry_run: bool, force: bool| adopt::AdoptOptions {
+                root,
+                base_dir: PathBuf::from("."),
+                dry_run,
+                apt: false,
+                force,
+                restart: false,
+                refresh: false,
+            };
+            match action {
+                AdoptAction::Apply {
+                    file,
+                    target,
+                    root,
+                    dry_run,
+                    apt,
+                    force,
+                    restart,
+                    refresh,
+                } => {
+                    let file = file.unwrap_or_else(|| PathBuf::from("system.graft"));
+                    check_file(&file, CheckFormat::Human)?;
+                    let spec = eval_system(&file, target.as_deref())?;
+                    let opts = adopt::AdoptOptions {
+                        root,
+                        base_dir: file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf(),
+                        dry_run,
+                        apt,
+                        force,
+                        restart,
+                        refresh,
+                    };
+                    let source = fs::canonicalize(&file).unwrap_or(file).display().to_string();
+                    adopt::adopt(&spec, &source, &opts)?;
+                }
+                AdoptAction::Status { root } => adopt::status(&root)?,
+                AdoptAction::Rollback { id, root, dry_run, force } => {
+                    adopt::rollback(&opts_for(root, dry_run, force), id)?
+                }
+                AdoptAction::Gc { keep, root, dry_run } => {
+                    adopt::gc(&opts_for(root, dry_run, false), keep)?
+                }
+                AdoptAction::Release { root, dry_run, force } => {
+                    adopt::release(&opts_for(root, dry_run, force))?
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
         Commands::Switch {

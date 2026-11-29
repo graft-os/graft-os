@@ -206,6 +206,7 @@ pub fn build_system_generation(
                 wanted_bins.extend(cas.list_package_bins(&lp.sha256));
             }
         }
+        link_nix_store_paths(&stage_rootfs, &embedded_dir, &format!("/graft/apps/{}", app_hash))?;
         let exposed_bins =
             install_in_os_shims(&stage_rootfs, &embedded_dir, &app_hash, Some(&wanted_bins))?;
         install_app_desktop_assets(&stage_rootfs, &embedded_dir, &exposed_bins)?;
@@ -666,7 +667,7 @@ fn copy_kernel_modules(kdir: &Path, stage_rootfs: &Path) -> Result<Option<String
     Ok(None)
 }
 
-fn install_build_output_into_rootfs(out_dir: &Path, rootfs: &Path) -> Result<(), String> {
+pub(crate) fn install_build_output_into_rootfs(out_dir: &Path, rootfs: &Path) -> Result<(), String> {
     let usr_local = rootfs.join("usr/local");
     copy_rootfs_into_staging(out_dir, &usr_local)?;
 
@@ -684,7 +685,7 @@ fn install_build_output_into_rootfs(out_dir: &Path, rootfs: &Path) -> Result<(),
     Ok(())
 }
 
-fn install_app_desktop_assets(
+pub(crate) fn install_app_desktop_assets(
     os_rootfs: &Path,
     embedded_dir: &Path,
     exposed_bins: &[String],
@@ -719,7 +720,7 @@ fn install_app_desktop_assets(
 }
 
 /// Resolves environments either from a replayed lockfile or from (cached) registry indices.
-struct EnvResolver<'a> {
+pub(crate) struct EnvResolver<'a> {
     cas: &'a Store,
     refresh: bool,
     lock: Option<&'a Lockfile>,
@@ -727,7 +728,7 @@ struct EnvResolver<'a> {
 }
 
 impl<'a> EnvResolver<'a> {
-    fn new(cas: &'a Store, opts: &'a BuildSystemOptions) -> Self {
+    pub(crate) fn new(cas: &'a Store, opts: &'a BuildSystemOptions) -> Self {
         Self {
             cas,
             refresh: opts.refresh,
@@ -766,7 +767,7 @@ impl<'a> EnvResolver<'a> {
         Some(env.clone())
     }
 
-    fn env(&mut self, key: &str, env: &EnvSpec) -> Result<LockedEnv, String> {
+    pub(crate) fn env(&mut self, key: &str, env: &EnvSpec) -> Result<LockedEnv, String> {
         self.env_full(key, env, false)
     }
 
@@ -774,7 +775,7 @@ impl<'a> EnvResolver<'a> {
     /// (bash/dash, coreutils, libc-bin, login, ...), which Debian never lists as dependencies.
     fn env_full(&mut self, key: &str, env: &EnvSpec, with_essential: bool) -> Result<LockedEnv, String> {
         let mut requested: Vec<String> = env.packages.iter().map(|p| p.name.clone()).collect();
-        let with_essential = with_essential && env.domain.provider == "debian";
+        let with_essential = with_essential && matches!(env.domain.provider.as_str(), "debian" | "ubuntu");
         if let Some(locked) = self.locked(key, &env.domain.to_string(), &requested, with_essential) {
             eprintln!("    [lock] replaying {} ({} pkgs)", key, locked.packages.len());
             for lp in &locked.packages {
@@ -843,7 +844,7 @@ impl<'a> EnvResolver<'a> {
     }
 }
 
-fn list_bins(out_dir: &Path) -> Vec<String> {
+pub(crate) fn list_bins(out_dir: &Path) -> Vec<String> {
     let mut bins = Vec::new();
     for sub in ["bin", "usr/bin", "sbin", "usr/sbin"] {
         if let Ok(rd) = fs::read_dir(out_dir.join(sub)) {
@@ -1077,12 +1078,32 @@ fn ensure_bootable_fhs_layout(rootfs: &Path) -> Result<(), String> {
 /// Generates zero-patch executable shims in `/usr/local/bin/<name>` inside the booted OS
 /// that run each cross-distro binary via its own embedded dynamic linker under `/graft/apps/<hash>`,
 /// preserving Wayland/X11/IME/DBus environment for GUI apps as well as CLI pipelines!
-fn install_in_os_shims(
+/// Installs `/usr/local/bin` shims for an isolated app embedded at `<apps_root>/<app_hash>`
+/// (`/graft/apps` in GraftOS images, `/opt/graft/apps` for `graft-os adopt`).
+pub(crate) fn install_in_os_shims(
     os_rootfs: &Path,
     embedded_dir: &Path,
     app_hash: &str,
     only: Option<&[String]>,
 ) -> Result<Vec<String>, String> {
+    install_in_os_shims_at(os_rootfs, embedded_dir, "/graft/apps", app_hash, only)
+}
+
+pub(crate) fn install_in_os_shims_at(
+    os_rootfs: &Path,
+    embedded_dir: &Path,
+    apps_root: &str,
+    app_hash: &str,
+    only: Option<&[String]>,
+) -> Result<Vec<String>, String> {
+    let app_prefix = format!("{}/{}", apps_root, app_hash);
+    // Every graft rootfs has an (empty) `nix/store` mount point; only a populated one is a Nix closure.
+    let is_nix = fs::read_dir(embedded_dir.join("nix/store"))
+        .map(|mut rd| rd.next().is_some())
+        .unwrap_or(false);
+    if is_nix {
+        return install_nix_app_shims(os_rootfs, embedded_dir, &app_prefix, only);
+    }
     let loader_rel = find_relative_loader(embedded_dir).ok_or_else(|| {
         format!(
             "no dynamic loader found inside isolated app {}",
@@ -1090,7 +1111,6 @@ fn install_in_os_shims(
         )
     })?;
 
-    let app_prefix = format!("/graft/apps/{}", app_hash);
     let lib_paths = collect_relative_lib_dirs(embedded_dir, &app_prefix);
     let shim_dir = os_rootfs.join("usr/local/bin");
     fs::create_dir_all(&shim_dir).map_err(|e| format!("mkdir /usr/local/bin: {}", e))?;
@@ -1138,6 +1158,81 @@ fn install_in_os_shims(
     }
     exposed.sort();
     Ok(exposed)
+}
+
+/// Shims for an isolated Nix closure (`registry.nix`). Nix binaries hardcode `/nix/store`
+/// paths, so each shim runs the store path directly when `/nix/store/<p>` exists (GraftOS images
+/// link the embedded closure there) and otherwise in a bwrap rooted at the embedded app.
+fn install_nix_app_shims(
+    os_rootfs: &Path,
+    embedded_dir: &Path,
+    app_prefix: &str,
+    only: Option<&[String]>,
+) -> Result<Vec<String>, String> {
+    let shim_dir = os_rootfs.join("usr/local/bin");
+    fs::create_dir_all(&shim_dir).map_err(|e| format!("mkdir /usr/local/bin: {}", e))?;
+    let mut exposed = Vec::new();
+    let Ok(entries) = fs::read_dir(embedded_dir.join("usr/bin")) else {
+        return Ok(exposed);
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Some(allow) = only {
+            if !allow.iter().any(|a| a == &name) {
+                continue;
+            }
+        }
+        // `usr/bin/<x>` -> `/nix/store/<p>/bin/<x>`
+        let Ok(target) = fs::read_link(entry.path()) else {
+            continue;
+        };
+        let target = target.to_string_lossy().to_string();
+        if !target.starts_with("/nix/store/") || exposed.contains(&name) {
+            continue;
+        }
+        let script = format!(
+            "#!/bin/sh\n\
+             P='{target}'\n\
+             if [ -x \"$P\" ]; then exec \"$P\" \"$@\"; fi\n\
+             D=\"$PWD\"\n\
+             exec bwrap --ro-bind '{app_prefix}' / --dev /dev --proc /proc --bind /tmp /tmp \
+             --ro-bind-try /etc /etc --ro-bind-try /run /run --ro-bind-try /sys /sys \
+             --bind-try \"$HOME\" \"$HOME\" --bind-try \"$D\" \"$D\" --chdir \"$D\" --die-with-parent \
+             \"$P\" \"$@\"\n",
+            target = target,
+            app_prefix = app_prefix,
+        );
+        let shim_path = shim_dir.join(&name);
+        fsx::write(&shim_path, script).map_err(|e| format!("write in-OS shim {}: {}", name, e))?;
+        let _ = fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755));
+        exposed.push(name);
+    }
+    Ok(exposed)
+}
+
+/// Links an embedded Nix closure into the OS's own `/nix/store` (GraftOS images own their
+/// root filesystem, so Nix shims then run without a sandbox).
+pub(crate) fn link_nix_store_paths(os_rootfs: &Path, embedded_dir: &Path, app_prefix: &str) -> Result<(), String> {
+    let Ok(rd) = fs::read_dir(embedded_dir.join("nix/store")) else {
+        return Ok(());
+    };
+    let store = os_rootfs.join("nix/store");
+    fs::create_dir_all(&store).map_err(|e| format!("mkdir /nix/store: {}", e))?;
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let link = store.join(&name);
+        if link.symlink_metadata().is_ok() {
+            continue;
+        }
+        std::os::unix::fs::symlink(
+            format!("{}/nix/store/{}", app_prefix, name.to_string_lossy()),
+            &link,
+        )
+        .map_err(|e| format!("link /nix/store/{}: {}", name.to_string_lossy(), e))?;
+    }
+    Ok(())
 }
 
 fn find_relative_loader(app_root: &Path) -> Option<String> {
@@ -1299,7 +1394,7 @@ done
     Ok(())
 }
 
-fn copy_rootfs_into_staging(src: &Path, dst: &Path) -> Result<(), String> {
+pub(crate) fn copy_rootfs_into_staging(src: &Path, dst: &Path) -> Result<(), String> {
     copy_into_root(src, dst, dst)
 }
 
@@ -1425,6 +1520,7 @@ mod tests {
             provider: "debian".into(),
             release: "trixie".into(),
             arch: "x86_64".into(),
+            repos: Default::default(),
         };
         let mut idx = RegistryIndex::new(domain.clone());
         idx.insert(meta("linux-image-amd64", "6.12.1", &["linux-image-6.12.1-amd64=6.12.1"]));

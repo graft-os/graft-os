@@ -64,7 +64,7 @@ fn write_fstab(rootfs: &Path, spec: &SystemSpec) -> Result<(), String> {
     Ok(())
 }
 
-fn write_timezone(rootfs: &Path, timezone: Option<&str>) -> Result<(), String> {
+pub(crate) fn write_timezone(rootfs: &Path, timezone: Option<&str>) -> Result<(), String> {
     let Some(tz) = timezone else {
         return Ok(());
     };
@@ -79,7 +79,7 @@ fn write_timezone(rootfs: &Path, timezone: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-fn write_locale_config(rootfs: &Path, loc: &LocaleSpec) -> Result<(), String> {
+pub(crate) fn write_locale_config(rootfs: &Path, loc: &LocaleSpec) -> Result<(), String> {
     fs::create_dir_all(rootfs.join("etc")).map_err(|e| format!("mkdir /etc: {}", e))?;
     let mut conf = format!("LANG={}\n", loc.default);
     let mut locales_to_gen = vec![loc.default.clone()];
@@ -102,7 +102,7 @@ fn write_locale_config(rootfs: &Path, loc: &LocaleSpec) -> Result<(), String> {
     Ok(())
 }
 
-fn write_modules_load(rootfs: &Path, boot_mods: &[String]) -> Result<(), String> {
+pub(crate) fn write_modules_load(rootfs: &Path, boot_mods: &[String]) -> Result<(), String> {
     if boot_mods.is_empty() {
         return Ok(());
     }
@@ -118,7 +118,7 @@ fn write_modules_load(rootfs: &Path, boot_mods: &[String]) -> Result<(), String>
     Ok(())
 }
 
-fn write_environment_d(rootfs: &Path, vars: &BTreeMap<String, String>) -> Result<(), String> {
+pub(crate) fn write_environment_d(rootfs: &Path, vars: &BTreeMap<String, String>) -> Result<(), String> {
     if vars.is_empty() {
         return Ok(());
     }
@@ -560,39 +560,7 @@ WantedBy=sysinit.target
     // Compile each declarative `system.services` entry into a native systemd `.service` unit!
     for svc in compiled_services {
         let unit_name = format!("graft-{}.service", svc.name);
-        let svc_type = if svc.restart == "no" { "oneshot" } else { "simple" };
-        let after_units: Vec<String> = svc
-            .after
-            .iter()
-            .map(|dep| {
-                if dep.contains('.') {
-                    dep.clone()
-                } else {
-                    format!("graft-{}.service", dep)
-                }
-            })
-            .collect();
-        let after_line = if after_units.is_empty() {
-            "After=local-fs.target graft-activate.service".to_string()
-        } else {
-            format!("After=graft-activate.service {}", after_units.join(" "))
-        };
-        let unit_content = format!(
-            "[Unit]\n\
-             Description={}\n\
-             {}\n\n\
-             [Service]\n\
-             Type={}\n\
-             ExecStart=/bin/sh -c '{}'\n\
-             Restart={}\n\n\
-             [Install]\n\
-             WantedBy=multi-user.target\n",
-            svc.description,
-            after_line,
-            svc_type,
-            svc.exec.replace('\'', "'\\''"),
-            svc.restart
-        );
+        let unit_content = render_service_unit(svc, "graft-activate.service");
         fsx::write(sys_units.join(&unit_name), unit_content)
             .map_err(|e| format!("write {}: {}", unit_name, e))?;
         if svc.enabled {
@@ -652,7 +620,44 @@ WantedBy=sysinit.target
     Ok(())
 }
 
-fn resolve_systemd_unit_path(rootfs: &Path, unit: &str) -> String {
+/// Renders a declarative service as a native systemd unit (`graft-<name>.service`).
+/// `ordering_anchor` is an extra unit every service starts after (`graft-activate.service` in
+/// GraftOS images; empty for `graft-os adopt` on a foreign host).
+pub(crate) fn render_service_unit(svc: &CompiledService, ordering_anchor: &str) -> String {
+    let svc_type = if svc.restart == "no" { "oneshot" } else { "simple" };
+    let mut after: Vec<String> = Vec::new();
+    if !ordering_anchor.is_empty() {
+        after.push(ordering_anchor.to_string());
+    }
+    if svc.after.is_empty() {
+        after.insert(0, "local-fs.target".to_string());
+    }
+    for dep in &svc.after {
+        after.push(if dep.contains('.') {
+            dep.clone()
+        } else {
+            format!("graft-{}.service", dep)
+        });
+    }
+    format!(
+        "[Unit]\n\
+         Description={}\n\
+         After={}\n\n\
+         [Service]\n\
+         Type={}\n\
+         ExecStart=/bin/sh -c '{}'\n\
+         Restart={}\n\n\
+         [Install]\n\
+         WantedBy=multi-user.target\n",
+        svc.description,
+        after.join(" "),
+        svc_type,
+        svc.exec.replace('\'', "'\\''"),
+        svc.restart
+    )
+}
+
+pub(crate) fn resolve_systemd_unit_path(rootfs: &Path, unit: &str) -> String {
     for prefix in [
         "usr/lib/systemd/system",
         "lib/systemd/system",
@@ -745,6 +750,7 @@ mod tests {
                     provider: "debian".into(),
                     release: "trixie".into(),
                     arch: "x86_64".into(),
+                    repos: Default::default(),
                 },
                 packages: vec![],
             },
