@@ -497,6 +497,40 @@ fi
 
 if have systemd-sysusers; then systemd-sysusers >/dev/null 2>&1 && log "systemd-sysusers"; fi
 
+# /etc/pam.d/common-{{auth,account,password,session}} come from libpam-runtime's postinst
+# (pam-auth-update); without them every PAM login (console, su, sudo) aborts with "Critical
+# error". pam-auth-update itself is not used: with an empty debconf database it either writes
+# nothing or (--force) a config that enables no profile at all, i.e. pam_permit for everyone.
+# This is Debian's default with the `unix` (+ `systemd`) profiles.
+if [ -d /etc/pam.d ] && [ -d /usr/share/pam ] && [ ! -e /etc/pam.d/common-auth ]; then
+  P='[success=1 default=ignore]'
+  printf 'auth\t%s\tpam_unix.so nullok\nauth\trequisite\tpam_deny.so\nauth\trequired\tpam_permit.so\n' "$P" > /etc/pam.d/common-auth
+  printf 'account\t[success=1 new_authtok_reqd=done default=ignore]\tpam_unix.so\naccount\trequisite\tpam_deny.so\naccount\trequired\tpam_permit.so\n' > /etc/pam.d/common-account
+  printf 'password\t%s\tpam_unix.so obscure yescrypt\npassword\trequisite\tpam_deny.so\npassword\trequired\tpam_permit.so\n' "$P" > /etc/pam.d/common-password
+  S='session\t[default=1]\tpam_permit.so\nsession\trequisite\tpam_deny.so\nsession\trequired\tpam_permit.so\nsession\trequired\tpam_unix.so\n'
+  printf "$S" > /etc/pam.d/common-session-noninteractive
+  printf "$S" > /etc/pam.d/common-session
+  for d in /usr/lib/*/security /lib/*/security; do
+    [ -e "$d/pam_systemd.so" ] && printf 'session\toptional\tpam_systemd.so\n' >> /etc/pam.d/common-session && break
+  done
+  log "pam common-* (pam_unix)"
+fi
+
+# libc-bin's postinst installs the default name service switch config
+if [ ! -e /etc/nsswitch.conf ] && [ -f /usr/share/libc-bin/nsswitch.conf ]; then
+  cp /usr/share/libc-bin/nsswitch.conf /etc/nsswitch.conf && log "nsswitch.conf"
+fi
+
+# base-files' postinst installs these from /usr/share/base-files (login shells need /etc/profile)
+if [ -d /usr/share/base-files ]; then
+  [ -e /etc/profile ] || cp /usr/share/base-files/profile /etc/profile
+  [ -e /etc/motd ] || cp /usr/share/base-files/motd /etc/motd 2>/dev/null
+  mkdir -p /root && chmod 0700 /root
+  [ -e /root/.profile ] || cp /usr/share/base-files/dot.profile /root/.profile 2>/dev/null
+  [ -e /root/.bashrc ] || cp /usr/share/base-files/dot.bashrc /root/.bashrc 2>/dev/null
+  log "base-files profile"
+fi
+
 if [ -d /usr/share/ca-certificates ] && have update-ca-certificates; then
   if [ ! -s /etc/ca-certificates.conf ]; then
     (cd /usr/share/ca-certificates && find . -name '*.crt' | sed 's|^\./||' | LC_ALL=C sort) > /etc/ca-certificates.conf

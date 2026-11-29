@@ -8,6 +8,7 @@ mod kmod;
 mod generations;
 mod image;
 mod iso;
+mod live;
 mod services;
 mod systemd;
 mod validate;
@@ -198,6 +199,34 @@ enum Commands {
         /// Output .iso file path
         #[arg(short, long, default_value = "graftos.iso")]
         output: PathBuf,
+    },
+    /// Build a hybrid live + installer ISO (CD/DVD or `dd` to USB): boots the generation from
+    /// the medium (squashfs + tmpfs overlay) and installs it to a disk with `graft-install`
+    LiveIso {
+        /// System file to build first (a new generation; `current` is not switched). Without
+        /// it, the generation from --gen (or the current one) is packed.
+        file: Option<PathBuf>,
+        /// Target System binding name in FILE (defaults to `default` or first System)
+        #[arg(long)]
+        target: Option<String>,
+        /// Existing generation to pack instead of building FILE
+        #[arg(long, conflicts_with = "file")]
+        gen: Option<u64>,
+        /// Output .iso file path
+        #[arg(short, long, default_value = "graftos-live.iso")]
+        output: PathBuf,
+        /// Log this user in automatically in the live session (console + serial)
+        #[arg(long)]
+        autologin: Option<String>,
+        /// Extra kernel parameter for the live boot entries (repeatable)
+        #[arg(long = "kernel-param")]
+        kernel_params: Vec<String>,
+        /// Force refresh of cached upstream registry indices (when building FILE)
+        #[arg(long)]
+        refresh: bool,
+        /// Replay the exact packages of a lockfile (when building FILE)
+        #[arg(long)]
+        lock: Option<PathBuf>,
     },
     /// Boot a generation in QEMU (or print the exact QEMU command if qemu-system-x86_64 isn't installed)
     Qemu {
@@ -678,6 +707,61 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 "    qemu-system-x86_64 -m 512M -bios /usr/share/OVMF/OVMF_CODE.fd -cdrom '{}' -nographic",
                 res.iso_path.display()
             );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::LiveIso {
+            file,
+            target,
+            gen,
+            output,
+            autologin,
+            kernel_params,
+            refresh,
+            lock,
+        } => {
+            let gen_store = GenerationStore::open(GenerationStore::default_root())?;
+            let cas = Store::open(Store::default_root())?;
+            let gen_id = if let Some(file) = file {
+                check_file(&file, CheckFormat::Human)?;
+                let spec = eval_system(&file, target.as_deref())?;
+                let built = image::build_system_generation(
+                    &spec,
+                    &cas,
+                    &gen_store,
+                    &BuildSystemOptions {
+                        base_dir: file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf(),
+                        init_bin: None,
+                        refresh,
+                        skip_kernel: false,
+                        lock: load_lock(lock.as_deref())?,
+                    },
+                )?;
+                print_built_summary(&built, false);
+                built.manifest.id
+            } else {
+                gen.or_else(|| gen_store.current_id()).ok_or(
+                    "no generation to pack: pass a system file (e.g. systems/live.graft) or --gen",
+                )?
+            };
+            let res = live::build_live_iso(
+                &gen_store,
+                &cas,
+                gen_id,
+                &output,
+                &live::LiveIsoOptions { autologin, kernel_params },
+            )?;
+            println!();
+            println!(
+                "CREATED GraftOS live + installer ISO: {} ({:.1} MB, rootfs squashfs {:.1} MB)",
+                res.iso_path.display(),
+                res.iso_bytes as f64 / 1048576.0,
+                res.squashfs_bytes as f64 / 1048576.0
+            );
+            println!("  Generation : #{}", res.gen_id);
+            println!("  SHA256     : {}", res.iso_sha256);
+            println!("  Boot menu  : Live | Live (copy to RAM) | Install GraftOS to disk");
+            println!("  USB stick  : sudo dd if='{}' of=/dev/sdX bs=4M conv=fsync status=progress", res.iso_path.display());
+            println!("  Try in QEMU: tests/live-iso-test.sh --interactive '{}'", res.iso_path.display());
             Ok(ExitCode::SUCCESS)
         }
         Commands::Qemu {

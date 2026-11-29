@@ -470,6 +470,34 @@ fn build_stage1_switch_root_initrd(
     kernel_release: Option<&str>,
     out_path: &Path,
 ) -> Result<usize, String> {
+    let mut wanted: Vec<String> = spec.kernel_modules.initrd.clone();
+    for fs_spec in spec.filesystems.values() {
+        if !matches!(fs_spec.fs_type.as_str(), "tmpfs" | "proc" | "sysfs" | "devtmpfs" | "swap") {
+            wanted.push(fs_spec.fs_type.clone());
+        }
+    }
+    build_stage1_initrd(full_rootfs, wanted, kernel_release, out_path)
+}
+
+/// Kernel modules a live ISO's initrd needs to find its medium on CD/USB/NVMe/SATA/virtio,
+/// mount the squashfs root under a tmpfs overlay, and (as the installed system's initrd)
+/// mount ext4/btrfs roots on any of those disks.
+pub(crate) const LIVE_INITRD_MODULES: &[&str] = &[
+    "sr_mod", "cdrom", "isofs", "squashfs", "overlay", "loop", "ahci", "ata_piix", "nvme",
+    "virtio_pci", "virtio_blk", "virtio_scsi", "scsi_mod", "sd_mod", "xhci_pci", "xhci_hcd",
+    "ehci_pci", "ohci_pci", "uhci_hcd", "usb_storage", "uas", "mmc_block", "sdhci_pci",
+    "hid_generic", "usbhid", "ext4", "btrfs", "vfat", "nls_cp437", "nls_iso8859_1",
+];
+
+/// Builds the Stage-1 initrd with the closure of `wanted` kernel modules. Besides `root=`
+/// switch_root it understands `graft.live` (find the ISO medium, overlay its squashfs on tmpfs)
+/// and `graft.toram` (copy the squashfs into RAM first so the medium can be removed).
+pub(crate) fn build_stage1_initrd(
+    full_rootfs: &Path,
+    mut wanted: Vec<String>,
+    kernel_release: Option<&str>,
+    out_path: &Path,
+) -> Result<usize, String> {
     let stage = out_path
         .parent()
         .unwrap_or_else(|| Path::new("."))
@@ -505,6 +533,7 @@ fn build_stage1_switch_root_initrd(
             for applet in [
                 "sh", "mount", "umount", "switch_root", "modprobe", "insmod", "sleep", "blkid",
                 "findfs", "mkdir", "cat", "grep", "sed", "ls", "mdev", "echo", "poweroff", "reboot",
+                "losetup", "cp", "free", "awk", "head", "test", "[",
             ] {
                 let _ = symlink("/bin/busybox", stage.join("bin").join(applet));
             }
@@ -514,12 +543,6 @@ fn build_stage1_switch_root_initrd(
 
     // Copy only the requested storage/fs modules (+ dependency closure, decompressed) into the
     // Stage-1 initrd so busybox `modprobe` can load `nvme`, `btrfs`, `xhci_pci`, etc.
-    let mut wanted: Vec<String> = spec.kernel_modules.initrd.clone();
-    for fs_spec in spec.filesystems.values() {
-        if !matches!(fs_spec.fs_type.as_str(), "tmpfs" | "proc" | "sysfs" | "devtmpfs" | "swap") {
-            wanted.push(fs_spec.fs_type.clone());
-        }
-    }
     for m in ["vfat", "nls_cp437", "nls_iso8859_1"] {
         wanted.push(m.to_string());
     }
@@ -572,14 +595,77 @@ ROOT_FSTYPE=""
 ROOT_FLAGS=""
 INIT_BIN="/sbin/init"
 
+LIVE=""
+TORAM=""
 for arg in $(cat /proc/cmdline); do
   case "$arg" in
+    graft.live|graft.live=*) LIVE=1 ;;
+    graft.toram) TORAM=1 ;;
     root=*) ROOT_DEV="${{arg#root=}}" ;;
     rootfstype=*) ROOT_FSTYPE="${{arg#rootfstype=}}" ;;
     rootflags=*) ROOT_FLAGS="${{arg#rootflags=}}" ;;
     init=*) INIT_BIN="${{arg#init=}}" ;;
   esac
 done
+
+# ---- Live ISO: find the medium carrying live/rootfs.sfs, overlay it on tmpfs ----
+if [ -n "$LIVE" ]; then
+  L=/run/graft-live
+  mkdir -p $L/medium $L/rootfs $L/rw
+  SQ=""
+  echo "[graft-initrd] Live boot: looking for the GraftOS medium..."
+  TRIES=0
+  while [ -z "$SQ" ] && [ "$TRIES" -lt 40 ]; do
+    for dev in /dev/sr* /dev/vd* /dev/sd* /dev/nvme*n* /dev/mmcblk* /dev/xvd*; do
+      [ -b "$dev" ] || continue
+      mount -t iso9660 -o ro "$dev" $L/medium 2>/dev/null || continue
+      for f in live/rootfs.sfs LIVE/ROOTFS.SFS; do
+        if [ -f "$L/medium/$f" ]; then SQ="$L/medium/$f"; echo "$dev" > $L/device; break; fi
+      done
+      [ -n "$SQ" ] && break
+      umount $L/medium 2>/dev/null
+    done
+    [ -n "$SQ" ] && break
+    sleep 0.5
+    TRIES=$((TRIES + 1))
+  done
+  if [ -z "$SQ" ]; then
+    echo "[graft-initrd] ERROR: no medium with live/rootfs.sfs found. Dropping to emergency shell."
+    exec /bin/sh
+  fi
+  echo "[graft-initrd] Found live medium $(cat $L/device)"
+  if [ -n "$TORAM" ]; then
+    echo "[graft-initrd] Copying the live root filesystem into RAM..."
+    mkdir -p $L/ram
+    mount -t tmpfs -o mode=0755 tmpfs $L/ram
+    mkdir -p $L/ram/boot
+    for f in boot/vmlinuz boot/initrd.img live/sdboot.efi BOOT/VMLINUZ BOOT/INITRD.IMG LIVE/SDBOOT.EFI; do
+      [ -f "$L/medium/$f" ] && cp "$L/medium/$f" $L/ram/boot/ 2>/dev/null
+    done
+    if cp "$SQ" $L/ram/rootfs.sfs; then
+      SQ=$L/ram/rootfs.sfs
+      umount $L/medium 2>/dev/null
+    else
+      echo "[graft-initrd] warning: not enough RAM for graft.toram, running from the medium"
+    fi
+  fi
+  if ! mount -t squashfs -o ro,loop "$SQ" $L/rootfs; then
+    echo "[graft-initrd] ERROR: cannot mount $SQ (squashfs/loop modules?). Dropping to emergency shell."
+    exec /bin/sh
+  fi
+  mount -t tmpfs -o mode=0755 tmpfs $L/rw
+  mkdir -p $L/rw/upper $L/rw/work
+  if ! mount -t overlay overlay -o lowerdir=$L/rootfs,upperdir=$L/rw/upper,workdir=$L/rw/work /newroot; then
+    echo "[graft-initrd] ERROR: overlay mount failed. Dropping to emergency shell."
+    exec /bin/sh
+  fi
+  mount --move /dev /newroot/dev 2>/dev/null || true
+  mount --move /proc /newroot/proc 2>/dev/null || true
+  mount --move /sys /newroot/sys 2>/dev/null || true
+  mount --move /run /newroot/run 2>/dev/null || true
+  echo "[graft-initrd] Switching root (live) -> $INIT_BIN"
+  exec switch_root /newroot "$INIT_BIN"
+fi
 
 resolve_root() {{
   case "$1" in
@@ -1257,6 +1343,26 @@ fn collect_relative_lib_dirs(app_root: &Path, prefix: &str) -> String {
     dirs.join(":")
 }
 
+/// `/etc/hosts` with localhost entries and `127.0.1.1 <hostname>` unless the name already resolves.
+fn with_hostname_entry(existing: &str, hostname: &str) -> String {
+    let mut out = if existing.trim().is_empty() {
+        "127.0.0.1\tlocalhost\n::1\t\tlocalhost ip6-localhost ip6-loopback\n".to_string()
+    } else {
+        existing.to_string()
+    };
+    let known = out.lines().any(|l| {
+        let l = l.split('#').next().unwrap_or("");
+        l.split_whitespace().skip(1).any(|n| n == hostname)
+    });
+    if !known && !hostname.is_empty() {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!("127.0.1.1\t{}\n", hostname));
+    }
+    out
+}
+
 fn write_declarative_etc(
     rootfs: &Path,
     spec: &SystemSpec,
@@ -1267,6 +1373,13 @@ fn write_declarative_etc(
 ) -> Result<(), String> {
     fsx::write(rootfs.join("etc/hostname"), format!("{}\n", spec.hostname))
         .map_err(|e| format!("write /etc/hostname: {}", e))?;
+    // The hostname must resolve (sudo, hostname -f): Debian's installer adds `127.0.1.1 <host>`
+    let hosts_path = rootfs.join("etc/hosts");
+    let hosts = with_hostname_entry(
+        &fs::read_to_string(&hosts_path).unwrap_or_default(),
+        &spec.hostname,
+    );
+    fsx::write(&hosts_path, hosts).map_err(|e| format!("write /etc/hosts: {}", e))?;
 
     let os_release = format!(
         "NAME=\"GraftOS\"\n\
@@ -1484,6 +1597,19 @@ mod tests {
         assert!(out.contains("TryExec=/usr/local/bin/sway\n"));
         assert!(out.contains("ExecStart=/usr/bin/other\n"), "unexposed binaries untouched");
         assert!(out.contains("Name=Sway\n"));
+    }
+
+    #[test]
+    fn hosts_file_resolves_the_hostname() {
+        let netbase = "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n";
+        let h = with_hostname_entry(netbase, "graftos");
+        assert!(h.starts_with(netbase));
+        assert!(h.ends_with("127.0.1.1\tgraftos\n"));
+        // idempotent, and a hostname already mapped (e.g. via declared files) is left alone
+        assert_eq!(with_hostname_entry(&h, "graftos"), h);
+        let custom = "10.0.0.5 graftos.lan graftos\n";
+        assert_eq!(with_hostname_entry(custom, "graftos"), custom);
+        assert!(with_hostname_entry("", "box").ends_with("ip6-loopback\n127.0.1.1\tbox\n"));
     }
 
     #[test]

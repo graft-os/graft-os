@@ -595,6 +595,18 @@ WantedBy=sysinit.target
         }
     }
 
+    // A login prompt on tty1, as Debian's systemd postinst enables (`systemctl enable
+    // getty@tty1.service`); graft does not run dpkg, so nothing else would.
+    if rootfs.join("usr/lib/systemd/system/getty@.service").exists() {
+        let getty_wants = sys_units.join("getty.target.wants");
+        fs::create_dir_all(&getty_wants)
+            .map_err(|e| format!("mkdir {}: {}", getty_wants.display(), e))?;
+        let link = getty_wants.join("getty@tty1.service");
+        if link.symlink_metadata().is_err() {
+            let _ = symlink("/usr/lib/systemd/system/getty@.service", link);
+        }
+    }
+
     // Set default systemd target (graphical.target if a DM is enabled, else multi-user.target)
     let default_target = sys_units.join("default.target");
     if default_target.symlink_metadata().is_ok() {
@@ -697,6 +709,7 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("usr/lib/systemd/system")).unwrap();
         fsx::write(tmp.join("usr/lib/systemd/system/gdm3.service"), "[Unit]\n").unwrap();
+        fsx::write(tmp.join("usr/lib/systemd/system/getty@.service"), "[Unit]\n").unwrap();
 
         let mut filesystems = BTreeMap::new();
         filesystems.insert(
@@ -767,6 +780,13 @@ mod tests {
         };
 
         install_system_configuration(&tmp, &spec, &[], 7, Some("6.12.0-amd64")).unwrap();
+
+        assert_eq!(
+            fs::read_link(tmp.join("etc/systemd/system/getty.target.wants/getty@tty1.service"))
+                .unwrap(),
+            Path::new("/usr/lib/systemd/system/getty@.service"),
+            "a tty1 login prompt is enabled like Debian's systemd postinst does"
+        );
 
         let fstab = fs::read_to_string(tmp.join("etc/fstab")).unwrap();
         assert!(fstab.contains("/dev/disk/by-uuid/abc-123\t/\tbtrfs\tsubvol=@graft"));

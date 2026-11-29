@@ -15,6 +15,7 @@
 - **Pure-Rust Bootable UEFI ISO (`graft-os iso`)**: Builds spec-compliant **ISO9660 + El Torito (`0xEF`) + FAT32 ESP (`efiboot.img`)** without `xorriso` or `grub-mkrescue`:
   - `--bootloader grub` *(default)*: Siphons Debian Trixie's monolithic UEFI GRUB (`grub-efi-amd64-bin`) and generates a **multi-generation GRUB boot menu**!
   - `--bootloader efi-stub`: Direct Linux UEFI Stub boot (`vmlinuz` as `/EFI/BOOT/BOOTX64.EFI` + `startup.nsh`).
+- **Live + installer ISO (`graft-os live-iso`)**: one hybrid image (CD/DVD, or `dd` to a USB stick) that boots a generation straight from the medium — zstd **squashfs** root (package ownership + SUID applied) under a tmpfs **overlay**, optional `graft.toram` — and installs it with **`graft-install`** (GPT: ESP + ext4, systemd-boot, `deploy`-compatible ESP layout). Boot menu: *Live*, *Live (copy to RAM)*, *Install GraftOS to disk*; unattended with `graft.install=/dev/vda`.
 - **Offline system validation**: `graft-os check` (and the first step of `plan`/`build`/`switch`) evaluates every `system { ... }` and reports *all* semantic errors before anything is downloaded — service dependency cycles with the full path (`dns -> net -> dns`), unknown/disabled `after` targets, RFC 1123 hostnames, unknown `init` modes, unsafe `files` paths, invalid `vars` names, duplicate/reserved uids and relative home/shell paths.
 - **Adopt an existing machine (`graft-os adopt`)**: manage a running Debian/Ubuntu (or any systemd) install from the same `system { ... }` file *without reinstalling it*. graft-os owns only what is declared (files, `vars`, timezone/locale/hostname, `services` as `graft-<name>.service`, `enable_units`, `users`, isolated `apps` of any ABI domain incl. Nix under `/opt/graft/apps/<hash>`, `builds`); `--apt` installs missing `base` packages with the host's apt. Pre-existing files are backed up before being taken over and restored on `release`; edits made behind graft-os' back are reported as drift instead of being overwritten; every apply is a generation (`status`, `rollback`, `gc`, `release`).
 - **Atomic OS Generations**: `graft-os switch`, `graft-os generations`, `graft-os diff`, and `graft-os rollback [--esp /boot]` (also switches the systemd-boot default).
@@ -24,6 +25,19 @@
 - **Reproducible rebuilds**: `graft-os switch --lock ~/.graft-os/generations/<N>/graft.lock` replays exactly that generation's packages; `graft-os plan` resolves everything without downloading and diffs the planned Rootstock closure against the current generation (`+`/`-`/`~ old -> new`).
 
 ---
+
+## Try it: live ISO (no setup)
+
+Download `graftos-live-x86_64.iso` from the [latest release](https://github.com/graft-os/graft-os/releases/latest), or build it yourself:
+
+```bash
+cargo run -p graft-os -- live-iso systems/live.graft --autologin graft -o graftos-live.iso
+```
+
+- **VM**: `nix shell nixpkgs#qemu_kvm -c tests/live-iso-test.sh --interactive graftos-live.iso` (UEFI + an empty 16 GB disk; `--disk` afterwards boots the installed disk). Without arguments the script runs the whole thing headless: live boot → unattended install → boot of the installed disk.
+- **USB stick**: `sudo dd if=graftos-live.iso of=/dev/sdX bs=4M conv=fsync status=progress`, boot it in UEFI mode (Secure Boot off).
+- **Live session**: user `graft`, password `graft`. Install with `sudo graft-install` (or the *Install GraftOS to disk* menu entry). The whole target disk is erased: GPT, 512 MiB ESP (systemd-boot) + ext4 root.
+- Any `init = "systemd"` system works: `graft-os live-iso systems/your-host.graft` (or `--gen N` for an existing generation).
 
 ## Quick Start
 
@@ -58,6 +72,10 @@ graft-os adopt apply systems/adopt-debian.example.graft --root /tmp/fake-root   
 # 4. Build a bootable UEFI ISO (GRUB multi-generation menu OR direct Linux EFI Stub!)
 cargo run -p graft-os -- iso --bootloader grub -o graftos-grub.iso
 cargo run -p graft-os -- iso --bootloader efi-stub -o graftos-efistub.iso
+
+# 4a. Live + installer ISO (boots from CD/USB, `sudo graft-install` puts it on a disk)
+cargo run -p graft-os -- live-iso systems/live.graft --autologin graft -o graftos-live.iso
+nix shell nixpkgs#qemu_kvm -c tests/live-iso-test.sh graftos-live.iso   # live -> install -> disk boot
 
 # 4b. Dry-run: resolve every environment (solver errors, download size) without fetching,
 #     then show added/removed/upgraded Rootstock packages vs the current generation

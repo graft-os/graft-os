@@ -5,7 +5,7 @@ use graft::registry;
 use graft::store::{sha256_hex, Store};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const SECTOR_SIZE: usize = 2048;
@@ -161,7 +161,27 @@ pub fn build_bootable_iso(
     })
 }
 
-fn fetch_debian_grub_efi(cas: &Store) -> Result<Vec<u8>, String> {
+pub(crate) fn fetch_debian_grub_efi(cas: &Store) -> Result<Vec<u8>, String> {
+    // Prefer Debian's monolithic CD/ISO UEFI GRUB (`gcdx64.efi.signed` / `gcdx64.efi`), then `grubx64.efi*`
+    fetch_debian_file(
+        cas,
+        &["grub-efi-amd64-signed", "grub-efi-amd64-unsigned"],
+        &[
+            "usr/lib/grub/x86_64-efi-signed/gcdx64.efi.signed",
+            "usr/lib/grub/x86_64-efi-signed/grubx64.efi.signed",
+            "usr/lib/grub/x86_64-efi/monolithic/gcdx64.efi",
+            "usr/lib/grub/x86_64-efi/monolithic/grubx64.efi",
+        ],
+    )
+}
+
+/// Fetches the first of `packages` found in Debian trixie (x86_64) into the CAS and returns the
+/// first of `paths` present inside it.
+pub(crate) fn fetch_debian_file(
+    cas: &Store,
+    packages: &[&str],
+    paths: &[&str],
+) -> Result<Vec<u8>, String> {
     let domain = AbiDomain {
         provider: "debian".into(),
         release: "trixie".into(),
@@ -169,30 +189,23 @@ fn fetch_debian_grub_efi(cas: &Store) -> Result<Vec<u8>, String> {
         repos: Default::default(),
     };
     let index = registry::load_registry_index(&domain, &cas.root, false)?;
-    let meta = index
-        .get_latest("grub-efi-amd64-signed")
-        .or_else(|| index.get_latest("grub-efi-amd64-unsigned"))
-        .ok_or("grub-efi-amd64-signed not found in debian:trixie")?
+    let meta = packages
+        .iter()
+        .find_map(|p| index.get_latest(p))
+        .ok_or_else(|| format!("none of {:?} found in debian:trixie", packages))?
         .clone();
     let locked = cas.fetch_and_store_package(&meta, None)?;
     let pkg_dir = cas.package_dir(&locked.sha256);
-
-    // Prefer Debian's monolithic CD/ISO UEFI GRUB (`gcdx64.efi.signed` / `gcdx64.efi`), then `grubx64.efi*`
-    for rel in [
-        "usr/lib/grub/x86_64-efi-signed/gcdx64.efi.signed",
-        "usr/lib/grub/x86_64-efi-signed/grubx64.efi.signed",
-        "usr/lib/grub/x86_64-efi/monolithic/gcdx64.efi",
-        "usr/lib/grub/x86_64-efi/monolithic/grubx64.efi",
-    ] {
+    for rel in paths {
         let p = pkg_dir.join(rel);
         if p.exists() {
-            eprintln!("    extracted GRUB UEFI binary: /{}", rel);
+            eprintln!("    extracted /{} from {}", rel, meta.name);
             return fs::read(&p).map_err(|e| format!("read {}: {}", p.display(), e));
         }
     }
-
     Err(format!(
-        "no monolithic UEFI GRUB binary found inside {} ({})",
+        "none of {:?} found inside {} ({})",
+        paths,
         meta.name,
         pkg_dir.display()
     ))
@@ -274,14 +287,31 @@ pub fn build_fat_esp_image(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, Strin
 // Pure-Rust ISO9660 + El Torito (UEFI Platform 0xEF) Image Writer
 // ============================================================================
 
+/// Contents of one ISO file: in memory, or streamed from disk while the image is written.
+pub enum IsoSource {
+    Bytes(Vec<u8>),
+    File(PathBuf),
+}
+
+impl IsoSource {
+    fn len(&self) -> Result<u64, String> {
+        match self {
+            IsoSource::Bytes(b) => Ok(b.len() as u64),
+            IsoSource::File(p) => fs::metadata(p)
+                .map(|m| m.len())
+                .map_err(|e| format!("stat {}: {}", p.display(), e)),
+        }
+    }
+}
+
 #[derive(Default)]
 struct IsoDirNode {
     subdirs: BTreeMap<String, IsoDirNode>,
-    files: BTreeMap<String, Vec<u8>>,
+    files: BTreeMap<String, u64>,
 }
 
 impl IsoDirNode {
-    fn insert_file(&mut self, path: &str, data: Vec<u8>) {
+    fn insert_file(&mut self, path: &str, len: u64) {
         let parts: Vec<String> = path
             .split('/')
             .filter(|s| !s.is_empty())
@@ -294,7 +324,7 @@ impl IsoDirNode {
         for dir in &parts[..parts.len() - 1] {
             cur = cur.subdirs.entry(dir.clone()).or_default();
         }
-        cur.files.insert(parts[parts.len() - 1].clone(), data);
+        cur.files.insert(parts[parts.len() - 1].clone(), len);
     }
 }
 
@@ -309,24 +339,55 @@ pub fn build_iso9660_el_torito(
     files: &[(String, Vec<u8>)],
     boot_img_path: &str,
 ) -> Result<Vec<u8>, String> {
+    let sources: Vec<(String, IsoSource)> = files
+        .iter()
+        .map(|(p, d)| (p.clone(), IsoSource::Bytes(d.clone())))
+        .collect();
+    let mut cur = Cursor::new(Vec::new());
+    write_iso9660_el_torito(volume_id, &sources, boot_img_path, false, &mut cur)?;
+    Ok(cur.into_inner())
+}
+
+/// Writes an ISO9660 + El Torito UEFI image to `out`, streaming `IsoSource::File` payloads
+/// (a multi-GB live squashfs never has to fit in memory).
+///
+/// With `hybrid`, sector 0 also carries an MBR whose only partition (type `0xEF`) is the
+/// embedded FAT ESP, so the same file boots when written raw to a USB stick (`dd`): UEFI
+/// firmware finds the ESP through the MBR, Linux still mounts the whole device as ISO9660.
+pub fn write_iso9660_el_torito<W: Write + Seek>(
+    volume_id: &str,
+    files: &[(String, IsoSource)],
+    boot_img_path: &str,
+    hybrid: bool,
+    out: &mut W,
+) -> Result<(), String> {
     let mut root = IsoDirNode::default();
-    for (p, data) in files {
-        root.insert_file(p, data.clone());
+    let mut sources: BTreeMap<String, &IsoSource> = BTreeMap::new();
+    for (p, src) in files {
+        let len = src.len()?;
+        if len > u32::MAX as u64 {
+            return Err(format!(
+                "{} is {:.1} GB; ISO9660 single-extent files are limited to 4 GB",
+                p,
+                len as f64 / 1e9
+            ));
+        }
+        root.insert_file(p, len);
+        sources.insert(p.to_ascii_uppercase().trim_start_matches('/').to_string(), src);
     }
 
     // Reserve fixed LBA layout:
-    // 0..15: System Area (32 KB)
+    // 0..15: System Area (32 KB; sector 0 holds the hybrid MBR)
     // 16: Primary Volume Descriptor
     // 17: El Torito Boot Record Volume Descriptor
     // 18: Volume Descriptor Set Terminator
     // 19: El Torito Boot Catalog
-    // 20..: Directory extents + File extents
+    // 20..: File extents + Directory extents
     let mut next_lba: u32 = 20;
 
     // 1. Assign LBAs for all files first (collecting path -> (lba, len))
     let mut file_extents: BTreeMap<String, (u32, u32)> = BTreeMap::new();
-    let mut file_blobs: Vec<(u32, Vec<u8>)> = Vec::new();
-    assign_file_lbas(&root, "", &mut next_lba, &mut file_extents, &mut file_blobs);
+    assign_file_lbas(&root, "", &mut next_lba, &mut file_extents);
 
     // 2. Assign LBAs for directories (two-pass so every directory knows child dir LBAs & sizes)
     let mut dir_sizes: BTreeMap<String, u32> = BTreeMap::new();
@@ -356,43 +417,81 @@ pub fn build_iso9660_el_torito(
         )
     })?;
 
-    // 4. Assemble full ISO buffer
-    let mut iso = vec![0u8; total_sectors as usize * SECTOR_SIZE];
+    let io = |e: std::io::Error| format!("write ISO: {}", e);
+    let put = |out: &mut W, lba: u32, data: &[u8]| -> Result<(), String> {
+        out.seek(SeekFrom::Start(lba as u64 * SECTOR_SIZE as u64)).map_err(io)?;
+        out.write_all(data).map_err(io)
+    };
+
+    // System area (+ hybrid MBR), then sectors 16..20
+    let mut system_area = vec![0u8; 16 * SECTOR_SIZE];
+    if hybrid {
+        system_area[..512].copy_from_slice(&build_hybrid_mbr(boot_lba, boot_len, total_sectors));
+    }
+    put(out, 0, &system_area)?;
 
     // Sector 16: Primary Volume Descriptor
     let root_lba = dir_lbas[""];
     let root_size = dir_sizes[""];
-    let pvd = build_pvd(volume_id, total_sectors, root_lba, root_size);
-    iso[16 * SECTOR_SIZE..17 * SECTOR_SIZE].copy_from_slice(&pvd);
+    put(out, 16, &build_pvd(volume_id, total_sectors, root_lba, root_size))?;
 
     // Sector 17: El Torito Boot Record Volume Descriptor (points to Catalog at LBA 19)
-    let brvd = build_el_torito_brvd(19);
-    iso[17 * SECTOR_SIZE..18 * SECTOR_SIZE].copy_from_slice(&brvd);
+    put(out, 17, &build_el_torito_brvd(19))?;
 
     // Sector 18: Volume Descriptor Set Terminator
     let mut term = [0u8; SECTOR_SIZE];
     term[0] = 255;
     term[1..6].copy_from_slice(b"CD001");
     term[6] = 1;
-    iso[18 * SECTOR_SIZE..19 * SECTOR_SIZE].copy_from_slice(&term);
+    put(out, 18, &term)?;
 
     // Sector 19: El Torito UEFI Boot Catalog (Platform ID 0xEF)
-    let catalog = build_el_torito_catalog(boot_lba, boot_len);
-    iso[19 * SECTOR_SIZE..20 * SECTOR_SIZE].copy_from_slice(&catalog);
+    put(out, 19, &build_el_torito_catalog(boot_lba, boot_len))?;
 
-    // Write file blobs
-    for (lba, data) in file_blobs {
-        let off = lba as usize * SECTOR_SIZE;
-        iso[off..off + data.len()].copy_from_slice(&data);
+    // File payloads
+    for (key, (lba, _len)) in &file_extents {
+        match sources.get(key) {
+            Some(IsoSource::Bytes(b)) => put(out, *lba, b)?,
+            Some(IsoSource::File(p)) => {
+                out.seek(SeekFrom::Start(*lba as u64 * SECTOR_SIZE as u64)).map_err(io)?;
+                let mut f = fs::File::open(p).map_err(|e| format!("open {}: {}", p.display(), e))?;
+                std::io::copy(&mut f, out).map_err(|e| format!("copy {}: {}", p.display(), e))?;
+            }
+            None => return Err(format!("internal: no source for ISO file {}", key)),
+        }
     }
 
-    // Write directory sectors
+    // Directory sectors
     for dl in dir_layouts {
-        let off = dl.lba as usize * SECTOR_SIZE;
-        iso[off..off + dl.bytes.len()].copy_from_slice(&dl.bytes);
+        put(out, dl.lba, &dl.bytes)?;
     }
 
-    Ok(iso)
+    // Pad the image to its full sector count (the last extent may end mid-sector)
+    let end = total_sectors as u64 * SECTOR_SIZE as u64;
+    out.seek(SeekFrom::Start(end - 1)).map_err(io)?;
+    out.write_all(&[0]).map_err(io)?;
+    out.flush().map_err(io)
+}
+
+/// MBR (sector 0) for isohybrid-style USB boot: one `0xEF` (EFI System) partition covering the
+/// embedded FAT image, in 512-byte LBAs.
+fn build_hybrid_mbr(esp_lba: u32, esp_len: u32, total_sectors: u32) -> [u8; 512] {
+    let mut mbr = [0u8; 512];
+    // Disk signature (deterministic, derived from the layout)
+    let sig = esp_lba ^ total_sectors.rotate_left(16) ^ 0x4752_4654;
+    mbr[440..444].copy_from_slice(&sig.to_le_bytes());
+    let start = esp_lba as u64 * 4;
+    let count = (esp_len as u64).div_ceil(512);
+    let e = &mut mbr[446..462];
+    e[0] = 0x00; // not active
+    e[1..4].copy_from_slice(&[0xFE, 0xFF, 0xFF]); // CHS: use LBA
+    e[4] = 0xEF;
+    e[5..8].copy_from_slice(&[0xFE, 0xFF, 0xFF]);
+    e[8..12].copy_from_slice(&(start as u32).to_le_bytes());
+    e[12..16].copy_from_slice(&(count as u32).to_le_bytes());
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    mbr
 }
 
 fn assign_file_lbas(
@@ -400,20 +499,17 @@ fn assign_file_lbas(
     prefix: &str,
     next_lba: &mut u32,
     extents: &mut BTreeMap<String, (u32, u32)>,
-    blobs: &mut Vec<(u32, Vec<u8>)>,
 ) {
-    for (name, data) in &node.files {
+    for (name, len) in &node.files {
         let key = if prefix.is_empty() {
             name.clone()
         } else {
             format!("{}/{}", prefix, name)
         };
         let lba = *next_lba;
-        let len = data.len() as u32;
-        let sectors = data.len().div_ceil(SECTOR_SIZE).max(1) as u32;
+        let sectors = (*len as usize).div_ceil(SECTOR_SIZE).max(1) as u32;
         *next_lba += sectors;
-        extents.insert(key, (lba, len));
-        blobs.push((lba, data.clone()));
+        extents.insert(key, (lba, *len as u32));
     }
     for (sub_name, sub) in &node.subdirs {
         let next_prefix = if prefix.is_empty() {
@@ -421,7 +517,7 @@ fn assign_file_lbas(
         } else {
             format!("{}/{}", prefix, sub_name)
         };
-        assign_file_lbas(sub, &next_prefix, next_lba, extents, blobs);
+        assign_file_lbas(sub, &next_prefix, next_lba, extents);
     }
 }
 
