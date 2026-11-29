@@ -27,6 +27,9 @@
 ## Quick Start
 
 ```bash
+# 0. Format system files (comment-preserving; --diff for CI)
+cargo run -p graft-os -- fmt --diff systems/*.graft
+
 # 1. Static type check + offline semantic validation (no downloads)
 cargo run -p graft-os -- check systems/minimal-debian.graft
 

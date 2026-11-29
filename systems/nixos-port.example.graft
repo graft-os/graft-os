@@ -7,8 +7,8 @@
 --   cargo run -p graft-os -- switch systems/your-host.graft
 --   sudo ./target/debug/graft-os deploy --root /mnt/@graft-gen-1 --esp /boot --subvol @graft-gen-1 --set-default
 
-import debian   from registry.debian { release = "trixie", arch = "x86_64" }
-import arch     from registry.arch   { release = "latest", arch = "x86_64" }
+import debian from registry.debian { release = "trixie", arch = "x86_64" }
+import arch   from registry.arch   { release = "latest", arch = "x86_64" }
 
 let default = system {
   hostname = "graft-desktop",
@@ -138,7 +138,6 @@ let default = system {
     isolate arch.fastfetch,
   ],
 
-
   -- Declarative user account (mirrors `users.users.<name>`)
   users = {
     alice = {
@@ -172,12 +171,12 @@ let default = system {
 
   -- Environment variables (fcitx5 Wayland frontend + locale + keyboard)
   vars = {
-    GTK_IM_MODULE   = "fcitx",
-    QT_IM_MODULE    = "fcitx",
-    XMODIFIERS      = "@im=fcitx",
-    SDL_IM_MODULE   = "fcitx",
-    INPUT_METHOD    = "fcitx",
-    EDITOR          = "nvim",
+    GTK_IM_MODULE = "fcitx",
+    QT_IM_MODULE  = "fcitx",
+    XMODIFIERS    = "@im=fcitx",
+    SDL_IM_MODULE = "fcitx",
+    INPUT_METHOD  = "fcitx",
+    EDITOR        = "nvim",
   },
 
   -- Declarative system config files
@@ -187,4 +186,3 @@ let default = system {
     "/etc/motd" = "Welcome to GraftOS (Debian 13 Trixie Rootstock + isolated Arch apps)!\n",
   },
 }
-

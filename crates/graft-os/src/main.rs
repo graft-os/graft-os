@@ -49,6 +49,16 @@ enum Commands {
         #[arg(long, value_enum, default_value = "human")]
         format: CheckFormat,
     },
+    /// Format system .graft files in place (comment-preserving, AST-verified graft fmt)
+    Fmt {
+        files: Vec<PathBuf>,
+        /// Do not write; exit non-zero if any file is not formatted
+        #[arg(long)]
+        check: bool,
+        /// Show a unified diff of what would change (implies --check)
+        #[arg(long)]
+        diff: bool,
+    },
     /// Resolve every environment of a system without downloading packages (dry run):
     /// prints package counts, download size and any solver errors
     Plan {
@@ -250,6 +260,41 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     Err(format!("{} error(s) in {}", diags.len(), filename))
                 }
             }
+        }
+        Commands::Fmt { files, check, diff } => {
+            let check = check || diff;
+            let mut unformatted = 0usize;
+            let mut errors = 0usize;
+            for file in &files {
+                let src = read_source(file)?;
+                let filename = file.display().to_string();
+                let formatted = match lang::fmt::format_source(&src) {
+                    Ok(f) => f,
+                    Err(d) => {
+                        errors += 1;
+                        eprintln!("{}", d.render(&filename, &src));
+                        continue;
+                    }
+                };
+                if formatted == src {
+                    continue;
+                }
+                unformatted += 1;
+                if diff {
+                    print!("{}", lang::fmt::unified_diff(&src, &formatted, &filename));
+                } else if check {
+                    println!("would reformat {}", filename);
+                } else {
+                    fs::write(file, &formatted)
+                        .map_err(|e| format!("failed writing {}: {}", filename, e))?;
+                    println!("formatted {}", filename);
+                }
+            }
+            Ok(if errors > 0 || (check && unformatted > 0) {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            })
         }
         Commands::Plan {
             file,
