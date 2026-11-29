@@ -82,6 +82,7 @@ pub fn deploy_generation(
     let loader_entry_path = opts.esp_dir.join("loader/entries").join(&entry_name);
     let loader_entry_content = render_systemd_boot_entry(&manifest, opts.subvol.as_deref());
 
+    check_target_root_safety(&opts.target_root, opts.replace)?;
     let target_has_content = target_is_populated(&opts.target_root);
     if rootfs_src.exists() && target_has_content && !opts.replace {
         return Err(format!(
@@ -235,6 +236,39 @@ pub fn set_default_entry(esp: &Path, gen_id: u64) -> Result<(), String> {
         out.insert_str(0, &format!("default {}\n", entry));
     }
     fsx::write(&conf, out).map_err(|e| format!("write {}: {}", conf.display(), e))
+}
+
+/// Refuses targets where a deploy (and especially `--replace` pruning) would destroy a live or
+/// foreign system: the running root filesystem, or a populated root that is not GraftOS.
+fn check_target_root_safety(target: &Path, replace: bool) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let same_as_running_root = match (fs::metadata(target), fs::metadata("/")) {
+        (Ok(t), Ok(r)) => t.dev() == r.dev() && t.ino() == r.ino(),
+        _ => false,
+    };
+    if same_as_running_root && std::env::var_os("GRAFT_OS_ALLOW_LIVE_ROOT").is_none() {
+        return Err(format!(
+            "refusing to deploy onto the running root filesystem ({}). Mount a fresh Btrfs \
+             subvolume (e.g. /mnt/@graft-gen-N) and deploy there instead.",
+            target.display()
+        ));
+    }
+    if replace && target_is_populated(target) && !looks_like_graftos_root(target) {
+        return Err(format!(
+            "refusing --replace: {} is not empty and does not look like a GraftOS root \
+             (no /etc/graft, os-release ID is not graftos). Pruning would delete another \
+             system's files; deploy into a fresh subvolume instead.",
+            target.display()
+        ));
+    }
+    Ok(())
+}
+
+fn looks_like_graftos_root(root: &Path) -> bool {
+    root.join("etc/graft").is_dir()
+        || fs::read_to_string(root.join("etc/os-release"))
+            .map(|s| s.lines().any(|l| l.trim() == "ID=graftos"))
+            .unwrap_or(false)
 }
 
 fn target_is_populated(root: &Path) -> bool {
@@ -559,6 +593,28 @@ mod deploy_fs_tests {
         let out = fs::read_to_string(&f).unwrap();
         assert!(out.contains("/\tbtrfs\tsubvol=@graft-gen-7\t"), "{}", out);
         assert!(out.contains("subvol=home"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn deploy_refuses_running_root_and_foreign_replace_targets() {
+        assert!(check_target_root_safety(Path::new("/"), false)
+            .unwrap_err()
+            .contains("running root"));
+
+        let tmp = std::env::temp_dir().join(format!("graft-deploy-safety-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("etc")).unwrap();
+        fs::write(tmp.join("etc/os-release"), "ID=nixos\n").unwrap();
+        // Populated foreign root: plain deploy is handled later (non-empty error), --replace refused.
+        assert!(check_target_root_safety(&tmp, true).unwrap_err().contains("GraftOS root"));
+        assert!(check_target_root_safety(&tmp, false).is_ok());
+        fs::write(tmp.join("etc/os-release"), "NAME=\"GraftOS\"\nID=graftos\n").unwrap();
+        assert!(check_target_root_safety(&tmp, true).is_ok());
+        // Empty targets are always fine.
+        let empty = tmp.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(check_target_root_safety(&empty, true).is_ok());
         let _ = fs::remove_dir_all(&tmp);
     }
 
