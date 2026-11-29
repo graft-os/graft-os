@@ -15,6 +15,7 @@
 - **Pure-Rust Bootable UEFI ISO (`graft-os iso`)**: Builds spec-compliant **ISO9660 + El Torito (`0xEF`) + FAT32 ESP (`efiboot.img`)** without `xorriso` or `grub-mkrescue`:
   - `--bootloader grub` *(default)*: Siphons Debian Trixie's monolithic UEFI GRUB (`grub-efi-amd64-bin`) and generates a **multi-generation GRUB boot menu**!
   - `--bootloader efi-stub`: Direct Linux UEFI Stub boot (`vmlinuz` as `/EFI/BOOT/BOOTX64.EFI` + `startup.nsh`).
+- **Offline system validation**: `graft-os check` (and the first step of `plan`/`build`/`switch`) evaluates every `system { ... }` and reports *all* semantic errors before anything is downloaded — service dependency cycles with the full path (`dns -> net -> dns`), unknown/disabled `after` targets, RFC 1123 hostnames, unknown `init` modes, unsafe `files` paths, invalid `vars` names, duplicate/reserved uids and relative home/shell paths.
 - **Atomic OS Generations**: `graft-os switch`, `graft-os generations`, `graft-os diff`, and `graft-os rollback [--esp /boot]` (also switches the systemd-boot default).
 - **Build-time activation (no dpkg)**: every package's `postinst` is replayed in a throwaway `bwrap` overlay to harvest `update-alternatives` (`vi`, `awk`, `editor`, ...); `depmod`, `ldconfig`, `locale-gen`, `systemd-sysusers`, GSettings/icon/font/MIME caches and CA bundles run in a second overlay whose result is merged into the generation. Debian `Essential: yes` packages are always part of a Debian Rootstock.
 - **Accounts**: Debian `base-passwd` master files + collision-free service accounts; `password_hash` (enforced) or `initial_password` (hashed at build time with SHA-512 crypt, only applied while no password exists on the target).
@@ -26,7 +27,7 @@
 ## Quick Start
 
 ```bash
-# 1. Static type check
+# 1. Static type check + offline semantic validation (no downloads)
 cargo run -p graft-os -- check systems/minimal-debian.graft
 
 # 2. Build & atomically switch to Generation #1 (Debian Trixie + Alpine jq + services)

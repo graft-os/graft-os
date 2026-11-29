@@ -9,6 +9,7 @@ mod image;
 mod iso;
 mod services;
 mod systemd;
+mod validate;
 
 use clap::{Parser, Subcommand};
 use deploy::DeployOptions;
@@ -179,6 +180,20 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     println!("OK: {} passed static GraftOS type check.", filename);
                     for (k, t) in types {
                         println!("  {} : {}", k, t);
+                    }
+                    // Evaluate every `system { ... }` binding and validate it offline.
+                    let (_, output) = lang::check_and_eval_file(&src, &file)
+                        .map_err(|d| d.render(&filename, &src))?;
+                    let mut errors = 0;
+                    for (name, v) in &output.bindings {
+                        if let Value::System(spec) = v {
+                            let report = validate::validate_system(spec);
+                            print_validation(name, &report);
+                            errors += report.errors.len();
+                        }
+                    }
+                    if errors > 0 {
+                        return Err(format!("{} system validation error(s) in {}", errors, filename));
                     }
                     Ok(ExitCode::SUCCESS)
                 }
@@ -578,9 +593,36 @@ fn eval_system(file: &Path, target: Option<&str>) -> Result<SystemSpec, String> 
             .ok_or_else(|| format!("no `system {{ ... }}` binding found in {}", filename))?
     };
 
-    match val {
-        Value::System(spec) => Ok(spec),
-        other => Err(format!("expected System, found {}", other)),
+    let spec = match val {
+        Value::System(spec) => spec,
+        other => return Err(format!("expected System, found {}", other)),
+    };
+    let report = validate::validate_system(&spec);
+    for w in &report.warnings {
+        eprintln!("warning: {}", w);
+    }
+    if !report.is_ok() {
+        for e in &report.errors {
+            eprintln!("error: {}", e);
+        }
+        return Err(format!(
+            "{} system validation error(s) in {} (nothing was downloaded)",
+            report.errors.len(),
+            filename
+        ));
+    }
+    Ok(spec)
+}
+
+fn print_validation(name: &str, report: &validate::Report) {
+    if report.is_ok() && report.warnings.is_empty() {
+        println!("OK: system `{}` passed offline validation.", name);
+    }
+    for w in &report.warnings {
+        eprintln!("warning: system `{}`: {}", name, w);
+    }
+    for e in &report.errors {
+        eprintln!("error: system `{}`: {}", name, e);
     }
 }
 

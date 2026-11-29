@@ -52,7 +52,7 @@ pub fn compile_services(
 
     // Kahn's topological sort with deterministic alphabetical tie-breaking
     let mut visited = BTreeSet::new();
-    let mut visiting = BTreeSet::new();
+    let mut visiting = Vec::new();
     let mut ordered = Vec::new();
 
     for name in services.keys() {
@@ -66,18 +66,21 @@ fn topo_visit(
     name: &str,
     services: &BTreeMap<String, ServiceSpec>,
     visited: &mut BTreeSet<String>,
-    visiting: &mut BTreeSet<String>,
+    visiting: &mut Vec<String>,
     out: &mut Vec<CompiledService>,
 ) -> Result<(), String> {
     if visited.contains(name) {
         return Ok(());
     }
-    if !visiting.insert(name.to_string()) {
+    if let Some(pos) = visiting.iter().position(|n| n == name) {
+        let mut cycle: Vec<&str> = visiting[pos..].iter().map(String::as_str).collect();
+        cycle.push(name);
         return Err(format!(
-            "circular service dependency detected involving '{}'",
-            name
+            "circular service dependency: {} (each service starts `after` the next)",
+            cycle.join(" -> ")
         ));
     }
+    visiting.push(name.to_string());
 
     if let Some(svc) = services.get(name) {
         for dep in &svc.after {
@@ -95,7 +98,7 @@ fn topo_visit(
         });
     }
 
-    visiting.remove(name);
+    visiting.pop();
     visited.insert(name.to_string());
     Ok(())
 }
