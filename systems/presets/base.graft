@@ -1,0 +1,80 @@
+-- GraftOS base presets: the boot-time plumbing every installed system wants, declared as
+-- ordinary `services` instead of being hardcoded into graft-init (which only mounts /etc/fstab,
+-- supervises, and shuts down in order).
+--
+-- Usage (merge with `&`):
+--   import base from "./presets/base.graft"
+--   let default = system { ..., services = base.core & base.dhcp("eth0") & { ... } }
+--                 & base.serial_login("ttyS0")
+--
+-- Rootstock packages these presets rely on (Alpine): `busybox` (getty, login, udhcpc, sysctl,
+-- syslogd), `mdevd` + `mdev-conf` (device nodes + module autoloading via $MODALIAS), `kmod`.
+
+-- Devices, kernel tunables, loopback and logging
+let core = {
+  devices = {
+    description = "mdevd device manager (coldplug + module autoload from /etc/mdev.conf)",
+    exec        = cmd "exec mdevd -C",
+    restart     = "always",
+    after       = [],
+  },
+  sysctl = {
+    description = "Apply /etc/sysctl.conf and /etc/sysctl.d/*.conf",
+    exec        = cmd "for f in /etc/sysctl.d/*.conf /etc/sysctl.conf; do [ -f \"$f\" ] && sysctl -q -p \"$f\"; done; true",
+    restart     = "no",
+    after       = [],
+  },
+  loopback = {
+    description = "Bring up the loopback interface",
+    exec        = cmd "ip link set lo up",
+    restart     = "no",
+    after       = [],
+  },
+  syslog = {
+    description = "BusyBox system log daemon",
+    exec        = cmd "exec syslogd -n -O /var/log/messages",
+    restart     = "always",
+    after       = [],
+  },
+}
+
+-- DHCP client on one interface (kernel names without udev: eth0, wlan0, ...). The driver may
+-- still be loading (mdevd autoloads it), and udhcpc does not bring the link up by itself.
+let dhcp = fn(iface: String) -> {
+  dhcp = {
+    description = "DHCP client on " ++ iface,
+    exec        = cmd "until ip link set ${iface} up 2>/dev/null; do sleep 0.5; done; exec udhcpc -f -i ${iface}",
+    restart     = "always",
+    after       = [ "devices", "loopback" ],
+  },
+}
+
+-- A login prompt instead of graft-init's root console shell
+-- (`graft.rescue` on the kernel command line still gets the shell).
+let vt_login = {
+  services = {
+    getty-tty1 = {
+      description = "Login prompt on tty1",
+      exec        = cmd "exec getty 38400 tty1",
+      restart     = "always",
+      after       = [],
+    },
+  },
+  files = {
+    "/etc/graft/console" = "none\n",
+  },
+}
+
+let serial_login = fn(tty: String) -> {
+  services = {
+    getty-serial = {
+      description = "Login prompt on " ++ tty,
+      exec        = cmd "exec getty -L 115200 ${tty} vt100",
+      restart     = "always",
+      after       = [],
+    },
+  },
+  files = {
+    "/etc/graft/console" = "none\n",
+  },
+}

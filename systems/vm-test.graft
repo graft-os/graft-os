@@ -1,8 +1,11 @@
 -- GraftOS VM smoke test (used by `tests/vm-test.sh`)
 -- Boots an Alpine musl disk rootfs through the Stage-1 switch_root initrd into graft-init
--- in QEMU and checks build-time activation (modules.dep), accounts and declared services.
+-- in QEMU and checks fstab mounts (by LABEL, without udev), mdevd module autoloading, DHCP,
+-- the serial login preset, accounts and build-time activation. The host then fscks both disks
+-- to prove graft-init's ordered shutdown unmounted them cleanly.
 
 import alpine from registry.alpine { release = "3.21", arch = "x86_64" }
+import base from "./presets/base.graft"
 
 let default = system {
   hostname = "graft-vmtest",
@@ -15,6 +18,11 @@ let default = system {
   },
   filesystems = {
     "/" = { device = "/dev/vda", fsType = "ext4", options = [ "rw" ] },
+    "/data" = {
+      device = "/dev/disk/by-label/graftdata",
+      fsType = "ext4",
+      options = [ "noatime" ],
+    },
   },
   bootloader = {
     kind = "systemd-boot",
@@ -27,6 +35,8 @@ let default = system {
     busybox-binsh,
     musl,
     kmod,
+    mdevd,
+    mdev-conf,
     tzdata,
   },
 
@@ -40,16 +50,16 @@ let default = system {
     },
   },
 
-  services = {
+  services = base.core & base.dhcp("eth0") & {
     vmtest = {
       description = "GraftOS VM smoke test",
       exec = cmd "/bin/sh /usr/local/sbin/graft-vmtest",
       restart = "no",
-      after = [],
+      after = [ "devices", "dhcp" ],
     },
   },
 
   files = {
-    "/usr/local/sbin/graft-vmtest" = "#!/bin/sh\nexec > /dev/ttyS0 2>&1\nok() { echo \"GRAFT-VMTEST PASS: $1\"; }\nbad() { echo \"GRAFT-VMTEST FAIL: $1\"; }\ncheck() { n=\"$1\"; shift; if \"$@\" >/dev/null 2>&1; then ok \"$n\"; else bad \"$n\"; fi; }\ncheck pid1-graft-init sh -c 'test \"$(readlink /proc/1/exe)\" = /init || grep -q graft-init /proc/1/cmdline'\ncheck no-systemd sh -c '! test -e /usr/lib/systemd/systemd'\ncheck busybox-sh test -x /bin/sh\ncheck passwd-uses-shadow sh -c 'grep -q \"^tester:x:\" /etc/passwd'\ncheck wheel-member sh -c 'grep -q \"^wheel:.*tester\" /etc/group'\ncheck shadow-group grep -q '^shadow:' /etc/group\ncheck tester-password grep -q '^tester:.6.' /etc/shadow\ncheck modprobe-runtime modprobe -n -v ext4\ncheck modules-dep sh -c 'test -s /lib/modules/$(uname -r)/modules.dep'\ncheck timezone sh -c 'readlink /etc/localtime | grep -q Asia/Seoul'\necho GRAFT-VMTEST DONE\ngraft-ctl poweroff\n",
+    "/usr/local/sbin/graft-vmtest" = "#!/bin/sh\ngrep -q graft.vmtest=off /proc/cmdline && exit 0\nexec > /dev/ttyS0 2>&1\nok() { echo \"GRAFT-VMTEST PASS: $1\"; }\nbad() { echo \"GRAFT-VMTEST FAIL: $1\"; }\ncheck() { n=\"$1\"; shift; if \"$@\" >/dev/null 2>&1; then ok \"$n\"; else bad \"$n\"; fi; }\nwaitfor() { i=0; while [ $i -lt 40 ]; do \"$@\" >/dev/null 2>&1 && return 0; sleep 0.5; i=$((i+1)); done; return 1; }\ncheck pid1-graft-init sh -c 'test \"$(readlink /proc/1/exe)\" = /init || grep -q graft-init /proc/1/cmdline'\ncheck no-systemd sh -c '! test -e /usr/lib/systemd/systemd'\ncheck busybox-sh test -x /bin/sh\ncheck passwd-uses-shadow sh -c 'grep -q \"^tester:x:\" /etc/passwd'\ncheck wheel-member sh -c 'grep -q \"^wheel:.*tester\" /etc/group'\ncheck shadow-group grep -q '^shadow:' /etc/group\ncheck tester-password grep -q '^tester:.6.' /etc/shadow\ncheck modprobe-runtime modprobe -n -v ext4\ncheck modules-dep sh -c 'test -s /lib/modules/$(uname -r)/modules.dep'\ncheck timezone sh -c 'readlink /etc/localtime | grep -q Asia/Seoul'\ncheck fstab-by-label grep -q '^LABEL=graftdata' /etc/fstab\ncheck data-mounted grep -q ' /data ext4 ' /proc/mounts\ncheck root-rw sh -c 'touch /var/tmp/rw-probe'\ncheck mdevd-running pgrep -x mdevd\ncheck modalias-autoload waitfor grep -q '^virtio_net ' /proc/modules\ncheck dhcp-lease waitfor sh -c 'ip -4 addr show eth0 | grep -q \"inet \"'\ncheck serial-getty waitfor pgrep -f 'getty -L 115200 ttyS0'\ncheck no-root-console sh -c '! ps -o ppid,args | awk \"\\$1==1 && \\$2==\\\"/bin/sh\\\" && NF==2\" | grep -q .'\ncheck graft-ctl-status sh -c 'graft-ctl status | grep -q \"devices .*running\"'\necho data-ok > /data/written-before-shutdown\necho GRAFT-VMTEST DONE\ngraft-ctl poweroff\n",
   },
-}
+} & base.serial_login("ttyS0")

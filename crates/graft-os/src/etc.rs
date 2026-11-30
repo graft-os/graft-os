@@ -18,6 +18,22 @@ pub fn install_system_configuration(rootfs: &Path, spec: &SystemSpec) -> Result<
     Ok(())
 }
 
+/// `/dev/disk/by-*` links are a udev convention; mdevd/busybox don't create them, so fstab
+/// names devices by tag instead (resolved by `mount`/`swapon` via libblkid or busybox volume_id).
+pub(crate) fn fstab_device(dev: &str) -> String {
+    for (prefix, tag) in [
+        ("/dev/disk/by-uuid/", "UUID"),
+        ("/dev/disk/by-label/", "LABEL"),
+        ("/dev/disk/by-partuuid/", "PARTUUID"),
+        ("/dev/disk/by-partlabel/", "PARTLABEL"),
+    ] {
+        if let Some(v) = dev.strip_prefix(prefix) {
+            return format!("{}={}", tag, v);
+        }
+    }
+    dev.to_string()
+}
+
 fn write_fstab(rootfs: &Path, spec: &SystemSpec) -> Result<(), String> {
     if spec.filesystems.is_empty() && spec.swap.is_empty() {
         return Ok(());
@@ -38,11 +54,15 @@ fn write_fstab(rootfs: &Path, spec: &SystemSpec) -> Result<(), String> {
         };
         out.push_str(&format!(
             "{}\t{}\t{}\t{}\t0\t{}\n",
-            f.device, mp, f.fs_type, opts, pass
+            fstab_device(&f.device),
+            mp,
+            f.fs_type,
+            opts,
+            pass
         ));
     }
     for sw in &spec.swap {
-        out.push_str(&format!("{}\tnone\tswap\tsw\t0\t0\n", sw));
+        out.push_str(&format!("{}\tnone\tswap\tsw\t0\t0\n", fstab_device(sw)));
     }
     fs::create_dir_all(rootfs.join("etc")).map_err(|e| format!("mkdir /etc: {}", e))?;
     fsx::write(rootfs.join("etc/fstab"), out).map_err(|e| format!("write /etc/fstab: {}", e))?;
@@ -434,8 +454,8 @@ mod tests {
         install_system_configuration(&tmp, &spec(users)).unwrap();
 
         let fstab = fs::read_to_string(tmp.join("etc/fstab")).unwrap();
-        assert!(fstab.contains("/dev/disk/by-uuid/abc-123\t/\tbtrfs\tsubvol=@graft"));
-        assert!(fstab.contains("/dev/disk/by-uuid/swap-1\tnone\tswap"));
+        assert!(fstab.contains("UUID=abc-123\t/\tbtrfs\tsubvol=@graft"), "{}", fstab);
+        assert!(fstab.contains("UUID=swap-1\tnone\tswap"), "{}", fstab);
 
         let passwd = fs::read_to_string(tmp.join("etc/passwd")).unwrap();
         assert!(passwd.contains("root:x:0:0:root:/root:/bin/sh"));

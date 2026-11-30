@@ -2,12 +2,17 @@
 //!
 //! Responsibilities:
 //! * mount the core virtual filesystems (`/proc`, `/sys`, `/dev`, `/dev/pts`, `/dev/shm`, `/run`, `/tmp`)
+//! * remount `/` as declared in `/etc/fstab`, mount the rest of it and enable swap
 //! * start declarative services from `/etc/graft/services.json` in topological order
 //! * supervise them (`restart = always | on-failure | no`) with crash-loop backoff
 //! * reap every orphaned zombie
-//! * keep an interactive root shell on the console
+//! * console: an interactive root shell (`/etc/graft/console` = `shell`, the default) or nothing
+//!   (`none`, when gettys are declared as services); `graft.rescue` on the kernel command line
+//!   always gets the shell
 //! * shut down cleanly on signals (busybox-compatible):
-//!   `SIGTERM`/`SIGINT` (Ctrl-Alt-Del) = reboot, `SIGUSR1` = halt, `SIGUSR2` = poweroff
+//!   `SIGTERM`/`SIGINT` (Ctrl-Alt-Del) = reboot, `SIGUSR1` = halt, `SIGUSR2` = poweroff:
+//!   services stop in reverse start order, then swap is disabled, filesystems unmounted and `/`
+//!   remounted read-only
 //! * `SIGHUP` = process `graft-ctl` requests (`/run/graft-sv/<name>.want`)
 
 mod backoff;
@@ -89,6 +94,99 @@ fn set_hostname_from_etc() -> String {
         let _ = libc::sethostname(host.as_ptr() as *const libc::c_char, host.len());
     }
     host
+}
+
+/// One `/etc/fstab` line: (device, mount point, type, options).
+fn parse_fstab(text: &str) -> Vec<(String, String, String, Vec<String>)> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            if f.len() < 3 {
+                return None;
+            }
+            let opts = f.get(3).unwrap_or(&"defaults");
+            Some((
+                f[0].to_string(),
+                f[1].to_string(),
+                f[2].to_string(),
+                opts.split(',').map(str::to_string).collect(),
+            ))
+        })
+        .collect()
+}
+
+/// Root is mounted by the Stage-1 initrd; honour `ro`/`rw` of its fstab entry.
+fn remount_root(fstab: &[(String, String, String, Vec<String>)]) {
+    let Some((_, _, _, opts)) = fstab.iter().find(|(_, mp, _, _)| mp == "/") else {
+        return;
+    };
+    let mut flags = libc::MS_REMOUNT;
+    if opts.iter().any(|o| o == "ro") {
+        flags |= libc::MS_RDONLY;
+    }
+    let root = CString::new("/").unwrap();
+    let rc = unsafe {
+        libc::mount(std::ptr::null(), root.as_ptr(), std::ptr::null(), flags, std::ptr::null())
+    };
+    if rc != 0 {
+        eprintln!(
+            "[graft-init] warning: remount / ({}): {}",
+            if flags & libc::MS_RDONLY != 0 { "ro" } else { "rw" },
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+/// Runs a sysinit helper (e.g. `mount -a`) to completion, reporting failures.
+fn run_sysinit(what: &str, argv: &[&str]) {
+    if !Path::new(argv[0]).exists() {
+        return;
+    }
+    let mut cmd = Command::new(argv[0]);
+    cmd.args(&argv[1..]).env("PATH", DEFAULT_PATH).stdin(Stdio::null());
+    child_pre_exec(&mut cmd, false);
+    match cmd.status() {
+        Ok(s) if s.success() => {}
+        Ok(s) => eprintln!("[graft-init] warning: {} exited with {}", what, s),
+        Err(e) => eprintln!("[graft-init] warning: {}: {}", what, e),
+    }
+}
+
+/// Mounts `/etc/fstab` (UUID=/LABEL= resolution is left to `mount`) and enables its swap.
+fn mount_fstab() {
+    let Ok(text) = fs::read_to_string("/etc/fstab") else {
+        return;
+    };
+    let fstab = parse_fstab(&text);
+    remount_root(&fstab);
+    for (_, mp, fstype, _) in &fstab {
+        if mp.starts_with('/') && fstype != "swap" {
+            let _ = fs::create_dir_all(mp);
+        }
+    }
+    run_sysinit("mount -a", &["/bin/mount", "-a"]);
+    if fstab.iter().any(|(_, _, t, _)| t == "swap") {
+        run_sysinit("swapon -a", &["/sbin/swapon", "-a"]);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Console {
+    Shell,
+    None,
+}
+
+/// `/etc/graft/console` (`shell` | `none`); `graft.rescue` on the kernel command line wins.
+fn console_policy(config: &str, cmdline: &str) -> Console {
+    if cmdline.split_whitespace().any(|a| a == "graft.rescue") {
+        return Console::Shell;
+    }
+    match config.trim() {
+        "none" | "login" => Console::None,
+        _ => Console::Shell,
+    }
 }
 
 fn pick_shell() -> &'static str {
@@ -234,6 +332,9 @@ fn spawn_shell(shell_bin: &str, hostname: &str) -> Option<i32> {
 
 struct Init {
     services: HashMap<String, ServiceEntry>,
+    /// Topological start order (stopped in reverse at shutdown)
+    order: Vec<String>,
+    console: Console,
     /// pid -> service name
     running: HashMap<i32, String>,
     /// service name -> earliest restart time
@@ -407,18 +508,69 @@ impl Init {
     }
 }
 
-fn shutdown(how: Shutdown, running: &HashMap<i32, String>) -> ! {
-    println!("[graft-init] shutting down ({:?})...", how);
-    for (pid, name) in running {
-        write_state(name, "stopped");
-        unsafe {
-            libc::kill(-*pid, libc::SIGTERM);
+/// Waits up to `timeout` for `pid` to exit, reaping (and dropping) anything else meanwhile.
+fn wait_for_exit(pid: i32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut status = 0;
+        let r = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+        if r == pid || (r < 0 && unsafe { libc::kill(pid, 0) } != 0) {
+            return true;
+        }
+        if r <= 0 {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+/// Mount points to unmount at shutdown, innermost first. `/` and the kernel's virtual
+/// filesystems stay (`/` is remounted read-only afterwards).
+fn unmount_order(mounts: &str) -> Vec<String> {
+    const KEEP: &[&str] = &["/", "/proc", "/sys", "/dev", "/dev/pts", "/dev/shm", "/run"];
+    let mut out: Vec<String> = mounts
+        .lines()
+        .filter_map(|l| l.split_whitespace().nth(1))
+        // /proc/mounts escapes spaces etc. as octal (`\040`)
+        .map(|m| m.replace("\\040", " "))
+        .filter(|m| !KEEP.contains(&m.as_str()) && !m.starts_with("/sys/") && !m.starts_with("/proc/"))
+        .collect();
+    out.reverse();
+    out
+}
+
+fn shutdown(how: Shutdown, init: &mut Init) -> ! {
+    println!("[graft-init] shutting down ({:?})...", how);
+    // 1. Services in reverse start order, each given a moment to exit cleanly
+    for name in init.order.clone().iter().rev() {
+        let pids: Vec<i32> = init
+            .running
+            .iter()
+            .filter(|(_, n)| *n == name)
+            .map(|(p, _)| *p)
+            .collect();
+        for pid in pids {
+            write_state(name, "stopped");
+            unsafe {
+                libc::kill(-pid, libc::SIGTERM);
+            }
+            if !wait_for_exit(pid, Duration::from_secs(3)) {
+                eprintln!("[graft-init] {} did not stop in time; killing", name);
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+                wait_for_exit(pid, Duration::from_secs(1));
+            }
+            init.running.remove(&pid);
+        }
+    }
+    // 2. Everything else (shell, gettys' children, stray daemons)
     unsafe {
         libc::kill(-1, libc::SIGTERM);
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         let mut status = 0;
         let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
@@ -432,6 +584,29 @@ fn shutdown(how: Shutdown, running: &HashMap<i32, String>) -> ! {
     unsafe {
         libc::kill(-1, libc::SIGKILL);
         while libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) > 0 {}
+        libc::sync();
+    }
+    // 3. Swap, filesystems, then `/` read-only
+    if let Ok(swaps) = fs::read_to_string("/proc/swaps") {
+        for dev in swaps.lines().skip(1).filter_map(|l| l.split_whitespace().next()) {
+            if let Ok(c) = CString::new(dev) {
+                unsafe {
+                    libc::swapoff(c.as_ptr());
+                }
+            }
+        }
+    }
+    for mp in unmount_order(&fs::read_to_string("/proc/mounts").unwrap_or_default()) {
+        if let Ok(c) = CString::new(mp.as_str()) {
+            if unsafe { libc::umount2(c.as_ptr(), 0) } != 0 {
+                // Busy (e.g. a lazy reference): detach so `/` can still go read-only
+                unsafe {
+                    libc::umount2(c.as_ptr(), libc::MNT_DETACH);
+                }
+            }
+        }
+    }
+    unsafe {
         libc::sync();
         let root = CString::new("/").unwrap();
         libc::mount(
@@ -476,8 +651,13 @@ fn main() {
     let _ = fs::create_dir_all(RUN_DIR);
     let _ = fs::write(format!("{}/.graft-init", RUN_DIR), format!("{}\n", std::process::id()));
 
-    // 2. Apply declarative hostname
+    // 2. Declared filesystems + swap, hostname
+    mount_fstab();
     let hostname = set_hostname_from_etc();
+    let console = console_policy(
+        &fs::read_to_string("/etc/graft/console").unwrap_or_default(),
+        &fs::read_to_string("/proc/cmdline").unwrap_or_default(),
+    );
 
     // 3. Print GraftOS banner
     println!();
@@ -492,6 +672,8 @@ fn main() {
     let list = load_services();
     let mut init = Init {
         services: list.iter().map(|s| (s.name.clone(), s.clone())).collect(),
+        order: list.iter().map(|s| s.name.clone()).collect(),
+        console,
         running: HashMap::new(),
         pending: HashMap::new(),
         tracker: RestartTracker::default(),
@@ -521,9 +703,11 @@ fn main() {
     println!();
 
     // 5. Console shell + supervision loop
-    init.shell_pid = spawn_shell(init.shell_bin, &hostname);
-    if init.shell_pid.is_none() {
-        init.shell_respawn_at = Some(Instant::now() + Duration::from_secs(2));
+    if init.console == Console::Shell {
+        init.shell_pid = spawn_shell(init.shell_bin, &hostname);
+        if init.shell_pid.is_none() {
+            init.shell_respawn_at = Some(Instant::now() + Duration::from_secs(2));
+        }
     }
     loop {
         // Reap anything that exited before we started waiting.
@@ -542,10 +726,42 @@ fn main() {
         match sig {
             libc::SIGCHLD => init.reap(),
             libc::SIGHUP => init.process_requests(),
-            libc::SIGTERM | libc::SIGINT => shutdown(Shutdown::Reboot, &init.running),
-            libc::SIGUSR1 => shutdown(Shutdown::Halt, &init.running),
-            libc::SIGUSR2 => shutdown(Shutdown::Poweroff, &init.running),
+            libc::SIGTERM | libc::SIGINT => shutdown(Shutdown::Reboot, &mut init),
+            libc::SIGUSR1 => shutdown(Shutdown::Halt, &mut init),
+            libc::SIGUSR2 => shutdown(Shutdown::Poweroff, &mut init),
             _ => {} // timeout (EAGAIN) or EINTR
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_fstab() {
+        let t = "# c\nUUID=abc\t/\text4\trw,noatime\t0\t1\n\nLABEL=d /data btrfs\n/dev/sda2 none swap sw 0 0\nbad\n";
+        let f = parse_fstab(t);
+        assert_eq!(f.len(), 3);
+        assert_eq!(f[0], ("UUID=abc".into(), "/".into(), "ext4".into(), vec!["rw".into(), "noatime".into()]));
+        assert_eq!(f[1].3, vec!["defaults".to_string()]);
+        assert_eq!(f[2].2, "swap");
+    }
+
+    #[test]
+    fn test_console_policy() {
+        assert_eq!(console_policy("", "quiet"), Console::Shell);
+        assert_eq!(console_policy("none\n", "quiet"), Console::None);
+        assert_eq!(console_policy("none", "root=/dev/vda graft.rescue"), Console::Shell);
+        assert_eq!(console_policy("none", "graft.rescuex"), Console::None);
+    }
+
+    #[test]
+    fn test_unmount_order() {
+        let m = "/dev/vda / ext4 rw 0 0\nproc /proc proc rw 0 0\nsysfs /sys sysfs rw 0 0\n\
+                 cgroup2 /sys/fs/cgroup cgroup2 rw 0 0\ndevtmpfs /dev devtmpfs rw 0 0\n\
+                 tmpfs /run tmpfs rw 0 0\ntmpfs /tmp tmpfs rw 0 0\n/dev/vdb /data ext4 rw 0 0\n\
+                 /dev/vdc /data/my\\040disk ext4 rw 0 0\n";
+        assert_eq!(unmount_order(m), vec!["/data/my disk", "/data", "/tmp"]);
     }
 }

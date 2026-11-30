@@ -215,6 +215,14 @@ pub fn build_system_generation(
         fs::copy(&exec_src, &exec_dst)
             .map_err(|e| format!("install /graft/bin/graft-exec: {}", e))?;
         let _ = fs::set_permissions(&exec_dst, fs::Permissions::from_mode(0o755));
+        rootstock::elf_closure(&stage_rootfs, "graft/bin/graft-exec").map_err(|e| {
+            format!(
+                "graft-exec {} cannot run inside the rootfs ({}): build it statically \
+                 (RUSTFLAGS=\"-C target-feature=+crt-static\") and pass `--exec-bin`",
+                exec_src.display(),
+                e
+            )
+        })?;
 
         // Provision unprivileged userns sysctl for bwrap
         let sysctl_p = stage_rootfs.join("etc/sysctl.d/90-graft-userns.conf");
@@ -425,7 +433,7 @@ pub fn build_system_generation(
 
     // graft-init is PID 1 for both the RAM initramfs and the disk rootfs
     let disk_rootfs = !spec.filesystems.is_empty();
-    install_init(&stage_rootfs, spec, opts.init_bin.as_deref())?;
+    install_init(&stage_rootfs, opts.init_bin.as_deref())?;
 
     // 5b. Build-time activation: depmod/ldconfig/CA bundle/schemas/caches
     eprintln!("==> [5b/6] Build-time activation...");
@@ -1265,6 +1273,18 @@ fn write_declarative_etc(
     );
     fsx::write(rootfs.join("etc/os-release"), os_release)
         .map_err(|e| format!("write /etc/os-release: {}", e))?;
+    // The Rootstock's own login banners point at its installer (Alpine: `setup-alpine`); a
+    // declared `files."/etc/motd"` / `"/etc/issue"` replaces these below.
+    fsx::write(rootfs.join("etc/issue"), "GraftOS \\n (\\l)\n\n")
+        .map_err(|e| format!("write /etc/issue: {}", e))?;
+    fsx::write(
+        rootfs.join("etc/motd"),
+        format!(
+            "GraftOS generation #{} ({})\nServices: graft-ctl status | System: /etc/graft/generation.txt\n",
+            gen_id, spec.base.domain
+        ),
+    )
+    .map_err(|e| format!("write /etc/motd: {}", e))?;
 
     let mut gen_txt = format!(
         "  Generation : #{}\n  Init       : graft-init\n  Rootstock  : {}\n  Kernel     : {}\n",
@@ -1311,84 +1331,66 @@ fn write_declarative_etc(
     Ok(())
 }
 
-fn install_init(
-    rootfs: &Path,
-    spec: &SystemSpec,
-    custom_init_bin: Option<&Path>,
-) -> Result<(), String> {
+/// Places for a prebuilt static graft-init, after `--init-bin` and `$GRAFT_INIT_BIN`.
+fn init_bin_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            out.push(dir.join("graft-init-static"));
+            // `target/<profile>/graft-os` -> `target/<triple>/release/graft-init`
+            if let Some(target) = dir.parent() {
+                for triple in ["x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu"] {
+                    out.push(target.join(triple).join("release/graft-init"));
+                }
+            }
+            out.push(dir.join("graft-init"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        out.push(PathBuf::from(home).join(".graft/bin/graft-init"));
+    }
+    out
+}
+
+/// Installs graft-init as `/init`. PID 1 runs on the Rootstock's libc, not the host's, so a
+/// candidate is only accepted when its ELF closure resolves inside the rootfs (a host-linked
+/// binary would panic the kernel at boot).
+fn install_init(rootfs: &Path, custom_init_bin: Option<&Path>) -> Result<(), String> {
     let init_path = rootfs.join("init");
-    if let Some(bin) = custom_init_bin {
+    let explicit: Vec<PathBuf> = custom_init_bin
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("GRAFT_INIT_BIN").map(PathBuf::from))
+        .into_iter()
+        .collect();
+    let candidates = if explicit.is_empty() { init_bin_candidates() } else { explicit.clone() };
+
+    let mut rejected = Vec::new();
+    for bin in candidates.iter().filter(|p| p.is_file()) {
         fs::copy(bin, &init_path)
-            .map_err(|e| format!("copy custom init binary {}: {}", bin.display(), e))?;
+            .map_err(|e| format!("copy init binary {}: {}", bin.display(), e))?;
         let _ = fs::set_permissions(&init_path, fs::Permissions::from_mode(0o755));
-        // PID 1 runs on the Rootstock's libc, not the host's: a host-linked graft-init would
-        // panic the kernel at boot.
-        rootstock::elf_closure(rootfs, "init").map_err(|e| {
-            format!(
-                "init binary {} cannot run inside the rootfs ({}).\n\
-                 Build a static graft-init with `scripts/build-static-init.sh` and pass its path to `--init-bin`.",
-                bin.display(),
-                e
-            )
-        })?;
-        return Ok(());
+        match rootstock::elf_closure(rootfs, "init") {
+            Ok(_) => {
+                eprintln!("    PID 1: {} -> /init", bin.display());
+                return Ok(());
+            }
+            Err(e) => rejected.push(format!("{} ({})", bin.display(), e)),
+        }
     }
-
-    let mut env_exports = String::new();
-    for (k, v) in &spec.vars {
-        env_exports.push_str(&format!("export {}='{}'\n", k, v.replace('\'', "'\\''")));
+    let _ = fs::remove_file(&init_path);
+    if let Some(bin) = explicit.first().filter(|b| !b.is_file()) {
+        return Err(format!("init binary {} does not exist", bin.display()));
     }
-
-    let script = format!(
-        r#"#!/bin/sh
-export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-export HOME="/root"
-export TERM="xterm-256color"
-{env_exports}
-mount -t proc proc /proc 2>/dev/null || true
-mount -t sysfs sysfs /sys 2>/dev/null || true
-mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-mount -t tmpfs tmpfs /tmp 2>/dev/null || true
-mount -t tmpfs tmpfs /run 2>/dev/null || true
-
-if [ -f /etc/hostname ]; then
-  hostname "$(cat /etc/hostname)" 2>/dev/null || true
-fi
-
-echo ""
-echo "============================================================"
-echo "  GraftOS — Declarative Immutable Linux"
-echo "  Host: $(cat /etc/hostname 2>/dev/null || echo graftos)"
-echo "============================================================"
-[ -f /etc/graft/generation.txt ] && cat /etc/graft/generation.txt
-if [ -x /usr/local/bin/graft-ctl ]; then
-  echo "[graft-init] Starting declarative services..."
-  /usr/local/bin/graft-ctl boot
-fi
-echo ""
-[ -f /etc/motd ] && cat /etc/motd
-echo ""
-
-for f in /etc/profile.d/*.sh; do
-  [ -r "$f" ] && . "$f"
-done
-
-SHELL_BIN="/bin/sh"
-[ -x /usr/bin/bash ] && SHELL_BIN="/usr/bin/bash"
-[ -x /bin/bash ] && SHELL_BIN="/bin/bash"
-
-export PS1="root@$(cat /etc/hostname 2>/dev/null || echo graftos) # "
-while true; do
-  "$SHELL_BIN"
-  echo "[graft-init] shell exited; respawning..."
-done
-"#,
-        env_exports = env_exports
-    );
-
-    fsx::write(&init_path, script).map_err(|e| format!("write /init: {}", e))?;
-    let _ = fs::set_permissions(&init_path, fs::Permissions::from_mode(0o755));
-    Ok(())
+    Err(format!(
+        "no graft-init that can run inside the rootfs was found{}.\n\
+         Build a static one with `scripts/build-static-init.sh` (it is then found automatically), \
+         or pass `--init-bin <path>` / set GRAFT_INIT_BIN.",
+        if rejected.is_empty() {
+            String::new()
+        } else {
+            format!(":\n  rejected {}", rejected.join("\n  rejected "))
+        }
+    ))
 }
 
 pub(crate) fn copy_rootfs_into_staging(src: &Path, dst: &Path) -> Result<(), String> {

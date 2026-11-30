@@ -76,7 +76,8 @@ enum Commands {
         /// Target System binding name (defaults to `default` or first System)
         #[arg(short, long)]
         target: Option<String>,
-        /// Optional static Rust `graft-init` binary to embed as PID 1 (/init)
+        /// Static `graft-init` to embed as PID 1 (/init); default: $GRAFT_INIT_BIN, then the output
+        /// of `scripts/build-static-init.sh` next to this binary
         #[arg(long)]
         init_bin: Option<PathBuf>,
         /// Optional `graft-exec` binary to embed for `sandbox(...)` apps (/graft/bin/graft-exec)
