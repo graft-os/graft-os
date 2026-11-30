@@ -1,8 +1,8 @@
 -- GraftOS Workstation Profile
--- Inherits `minimal-debian.graft` via local module import + `&` deep merge:
+-- Inherits `minimal.graft` via local module import + `&` deep merge:
 -- adds Alpine `curl` AND adds a declarative local status HTTP service!
 
-import minimal from "./minimal-debian.graft"
+import minimal from "./minimal.graft"
 import alpine  from registry.alpine { release = "3.21", arch = "x86_64" }
 
 let default = minimal.default & {
@@ -23,7 +23,7 @@ let default = minimal.default & {
   },
 
   files = {
-    "/etc/motd" = "Welcome to GraftOS Workstation (inherited from minimal-debian.graft)!\nTry: graft-ctl status && cat /run/graft-boot.json\n",
+    "/etc/motd" = "Welcome to GraftOS Workstation (inherited from minimal.graft)!\nTry: graft-ctl status && cat /run/graft-boot.json\n",
     "/etc/graft/profile" = "workstation\n",
   },
 }

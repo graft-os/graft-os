@@ -10,8 +10,6 @@ pub struct GenerationManifest {
     pub id: u64,
     pub created_unix: u64,
     pub hostname: String,
-    #[serde(default = "default_init_mode")]
-    pub init_mode: String,
     #[serde(default)]
     pub disk_rootfs: bool,
     #[serde(default)]
@@ -32,8 +30,6 @@ pub struct GenerationManifest {
     #[serde(default)]
     pub services: Vec<String>,
     #[serde(default)]
-    pub enable_units: Vec<String>,
-    #[serde(default)]
     pub kernel_params: Vec<String>,
     #[serde(default)]
     pub root_device: Option<String>,
@@ -44,17 +40,10 @@ pub struct GenerationManifest {
     /// Non-root ownership recorded from package archives (`path -> (uid, gid)`)
     #[serde(default)]
     pub owners: BTreeMap<String, (u64, u64)>,
-    /// `update-alternatives` links applied at build time (`name -> path`)
-    #[serde(default)]
-    pub alternatives: Vec<String>,
-    /// Whether postinst-equivalent activation ran at build time (else at first boot)
+    /// Whether cache activation (depmod, CA bundle, schemas, ...) ran at build time
     #[serde(default)]
     pub build_time_activation: bool,
     pub declarative_files: Vec<String>,
-}
-
-fn default_init_mode() -> String {
-    "posix".to_string()
 }
 
 fn default_app_mode() -> String {
@@ -296,7 +285,6 @@ pub fn render_diff(a: &GenerationManifest, b: &GenerationManifest) -> String {
     let opt = |o: &Option<String>| o.clone().unwrap_or_else(|| "-".to_string());
     scalar("kernel", opt(&a.kernel_version), opt(&b.kernel_version));
     scalar("timezone", opt(&a.timezone), opt(&b.timezone));
-    scalar("init", a.init_mode.clone(), b.init_mode.clone());
     scalar("root", opt(&a.root_device), opt(&b.root_device));
     scalar(
         "initramfs",
@@ -317,14 +305,12 @@ pub fn render_diff(a: &GenerationManifest, b: &GenerationManifest) -> String {
             .collect()
     };
     let (apps_a, apps_b) = (apps(a), apps(b));
-    let sections: [(&str, Vec<String>); 8] = [
+    let sections: [(&str, Vec<String>); 6] = [
         ("isolated apps", set_diff(&apps_a, &apps_b)),
         ("services", set_diff(&a.services, &b.services)),
-        ("systemd units", set_diff(&a.enable_units, &b.enable_units)),
         ("users", set_diff(&a.users, &b.users)),
         ("kernel params", set_diff(&a.kernel_params, &b.kernel_params)),
         ("builds", set_diff(&a.builds, &b.builds)),
-        ("alternatives", set_diff(&a.alternatives, &b.alternatives)),
         ("files", set_diff(&a.declarative_files, &b.declarative_files)),
     ];
     for (label, lines) in sections {
@@ -355,7 +341,6 @@ mod tests {
             id,
             created_unix: 0,
             hostname: "box".into(),
-            init_mode: "posix".into(),
             disk_rootfs: false,
             timezone: None,
             rootstock_domain: "debian:trixie:x86_64".into(),
@@ -370,13 +355,11 @@ mod tests {
             builds: Vec::new(),
             users: Vec::new(),
             services: Vec::new(),
-            enable_units: Vec::new(),
             kernel_params: Vec::new(),
             root_device: None,
             root_fs_type: None,
             special_modes: BTreeMap::new(),
             owners: BTreeMap::new(),
-            alternatives: Vec::new(),
             build_time_activation: false,
             declarative_files: Vec::new(),
         }

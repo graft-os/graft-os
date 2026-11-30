@@ -58,25 +58,24 @@ pub fn validate_system(spec: &SystemSpec) -> Report {
         ));
     }
 
-    if !matches!(spec.init.as_str(), "posix" | "graft-init" | "systemd") {
+    // graft-init is the only PID 1; "posix" is the evaluator's default when `init` is unset.
+    if !matches!(spec.init.as_str(), "posix" | "graft-init") {
         r.err(&["init"], format!(
-            "init = \"{}\" is unknown (expected \"posix\", \"graft-init\" or \"systemd\")",
+            "init = \"{}\" is not supported: GraftOS always boots graft-init (declare `services` instead; drop the `init` key)",
             spec.init
         ));
     }
-    if spec.init != "systemd" {
-        if !spec.enable_units.is_empty() {
-            r.warn(&["enable_units"], format!(
-                "enable_units ({}) has no effect unless init = \"systemd\"",
-                spec.enable_units.join(", ")
-            ));
-        }
-        if !spec.user_units.is_empty() {
-            r.warn(&["user_units"], format!(
-                "user_units ({}) has no effect unless init = \"systemd\"",
-                spec.user_units.join(", ")
-            ));
-        }
+    if !spec.enable_units.is_empty() {
+        r.err(&["enable_units"], format!(
+            "enable_units ({}) is not supported: GraftOS has no systemd, declare `services` instead",
+            spec.enable_units.join(", ")
+        ));
+    }
+    if !spec.user_units.is_empty() {
+        r.err(&["user_units"], format!(
+            "user_units ({}) is not supported: GraftOS has no systemd user manager",
+            spec.user_units.join(", ")
+        ));
     }
 
     if let Err(e) = services::compile_services(&spec.services) {

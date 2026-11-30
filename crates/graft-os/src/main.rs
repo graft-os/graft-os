@@ -1,7 +1,7 @@
-mod adopt;
 mod cpio;
 mod crypt;
 mod deploy;
+mod etc;
 mod fsx;
 mod activate;
 mod kmod;
@@ -9,7 +9,6 @@ mod generations;
 mod image;
 mod iso;
 mod services;
-mod systemd;
 mod validate;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -34,72 +33,11 @@ use std::process::{Command, ExitCode};
 #[command(
     name = "graft-os",
     version,
-    about = "Declarative immutable Linux distribution builder powered by graft (Debian Trixie Rootstock + isolated cross-distro apps)"
+    about = "Declarative immutable Linux distribution builder powered by graft (graft-init PID 1 + isolated cross-distro apps)"
 )]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
-}
-
-#[derive(Subcommand)]
-enum AdoptAction {
-    /// Render the system file's managed state and reconcile the host with it
-    Apply {
-        /// System file (defaults to ./system.graft)
-        file: Option<PathBuf>,
-        #[arg(long)]
-        target: Option<String>,
-        /// Root to manage (default `/`, the running system; another directory only stages files)
-        #[arg(long, default_value = "/")]
-        root: PathBuf,
-        /// Show what would change without changing anything
-        #[arg(long)]
-        dry_run: bool,
-        /// Install missing Rootstock (`base`) packages with the host's apt
-        #[arg(long)]
-        apt: bool,
-        /// Overwrite managed files that were edited outside graft-os
-        #[arg(long)]
-        force: bool,
-        /// Restart services whose unit changed
-        #[arg(long)]
-        restart: bool,
-        #[arg(long)]
-        refresh: bool,
-    },
-    /// Show the adopted generation and any drift of managed files
-    Status {
-        #[arg(long, default_value = "/")]
-        root: PathBuf,
-    },
-    /// Re-apply an earlier adopted generation (default: the previous one)
-    Rollback {
-        id: Option<u64>,
-        #[arg(long, default_value = "/")]
-        root: PathBuf,
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long)]
-        force: bool,
-    },
-    /// Delete undeclared app trees and old adopted generations (keeps the newest `--keep`)
-    Gc {
-        #[arg(long, default_value = "3")]
-        keep: usize,
-        #[arg(long, default_value = "/")]
-        root: PathBuf,
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// Stop managing the host: remove managed files and restore the originals
-    Release {
-        #[arg(long, default_value = "/")]
-        root: PathBuf,
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long)]
-        force: bool,
-    },
 }
 
 #[derive(Subcommand)]
@@ -259,12 +197,6 @@ enum Commands {
         refresh: bool,
         #[arg(long)]
         json: bool,
-    },
-    /// Manage an existing Debian/Ubuntu (or any systemd) install from a system file without
-    /// replacing it: files, services, users, isolated apps; with generations and rollback
-    Adopt {
-        #[command(subcommand)]
-        action: AdoptAction,
     },
     /// Garbage-collect old GraftOS generations while keeping the active + latest N generations
     Gc {
@@ -474,55 +406,6 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             )?;
             Ok(if failing { ExitCode::FAILURE } else { ExitCode::SUCCESS })
         }
-        Commands::Adopt { action } => {
-            let opts_for = |root: PathBuf, dry_run: bool, force: bool| adopt::AdoptOptions {
-                root,
-                base_dir: PathBuf::from("."),
-                dry_run,
-                apt: false,
-                force,
-                restart: false,
-                refresh: false,
-            };
-            match action {
-                AdoptAction::Apply {
-                    file,
-                    target,
-                    root,
-                    dry_run,
-                    apt,
-                    force,
-                    restart,
-                    refresh,
-                } => {
-                    let file = file.unwrap_or_else(|| PathBuf::from("system.graft"));
-                    check_file(&file, CheckFormat::Human)?;
-                    let spec = eval_system(&file, target.as_deref())?;
-                    let opts = adopt::AdoptOptions {
-                        root,
-                        base_dir: file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf(),
-                        dry_run,
-                        apt,
-                        force,
-                        restart,
-                        refresh,
-                    };
-                    let source = fs::canonicalize(&file).unwrap_or(file).display().to_string();
-                    adopt::adopt(&spec, &source, &opts)?;
-                }
-                AdoptAction::Status { root } => adopt::status(&root)?,
-                AdoptAction::Rollback { id, root, dry_run, force } => {
-                    adopt::rollback(&opts_for(root, dry_run, force), id)?
-                }
-                AdoptAction::Gc { keep, root, dry_run } => {
-                    adopt::gc(&opts_for(root, dry_run, false), keep)?
-                }
-                AdoptAction::Release { root, dry_run, force } => {
-                    adopt::release(&opts_for(root, dry_run, force))?
-                }
-            }
-            Ok(ExitCode::SUCCESS)
-        }
         Commands::Switch {
             file,
             target,
@@ -566,7 +449,6 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                             "created_unix": m.created_unix,
                             "hostname": m.hostname,
                             "rootstock": m.rootstock_domain,
-                            "init": m.init_mode,
                             "kernel": m.kernel_version,
                             "packages": m.base_packages.len(),
                             "isolated_apps": m.isolated_apps.len(),
@@ -885,10 +767,6 @@ fn print_plan_vs_current(spec: &SystemSpec, planned: &std::collections::BTreeMap
         println!("  rootstock: {} -> {}", cur.rootstock_domain, spec.base.domain);
         any = true;
     }
-    if cur.init_mode != spec.init {
-        println!("  init     : {} -> {}", cur.init_mode, spec.init);
-        any = true;
-    }
     let pkgs = generations::render_package_changes("rootstock packages", &cur.base_packages, planned);
     if !pkgs.is_empty() {
         print!("{}", pkgs);
@@ -1015,8 +893,7 @@ fn print_built_summary(built: &image::BuiltGeneration, switched: bool) {
     );
     println!("  Directory  : {}", built.gen_dir.display());
     println!(
-        "  Init Mode  : {} ({})",
-        m.init_mode,
+        "  Boot Mode  : {}",
         if m.disk_rootfs { "disk rootfs + stage1 switch_root initrd" } else { "RAM initramfs" }
     );
     println!("  Rootstock  : {} ({} packages)", m.rootstock_domain, m.base_packages.len());
@@ -1047,9 +924,6 @@ fn print_built_summary(built: &image::BuiltGeneration, switched: bool) {
     }
     if !m.users.is_empty() {
         println!("  Users      : {:?}", m.users);
-    }
-    if !m.enable_units.is_empty() {
-        println!("  Systemd    : {:?}", m.enable_units);
     }
     if !m.isolated_apps.is_empty() {
         for app in &m.isolated_apps {

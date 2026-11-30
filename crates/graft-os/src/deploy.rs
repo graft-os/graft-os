@@ -356,11 +356,7 @@ pub fn render_systemd_boot_entry(manifest: &GenerationManifest, subvol: Option<&
             kopts.push(format!("rootflags=subvol={}", sv));
         }
         kopts.push("rw".to_string());
-        if manifest.init_mode == "systemd" {
-            kopts.push("init=/sbin/init".to_string());
-        } else {
-            kopts.push("init=/init".to_string());
-        }
+        kopts.push("init=/init".to_string());
     } else {
         kopts.push("rdinit=/init".to_string());
     }
@@ -539,7 +535,6 @@ mod tests {
             id: 3,
             created_unix: 0,
             hostname: "nixos".into(),
-            init_mode: "systemd".into(),
             disk_rootfs: true,
             timezone: Some("Asia/Seoul".into()),
             rootstock_domain: "debian:trixie:x86_64".into(),
@@ -554,13 +549,11 @@ mod tests {
             builds: vec![],
             users: vec!["jihoo".into()],
             services: vec![],
-            enable_units: vec!["gdm.service".into()],
             kernel_params: vec!["quiet".into()],
             root_device: Some("/dev/disk/by-uuid/00000000-0000-0000-0000-000000000001".into()),
             root_fs_type: Some("btrfs".into()),
             special_modes: BTreeMap::new(),
             owners: BTreeMap::new(),
-            alternatives: vec![],
             build_time_activation: false,
             declarative_files: vec![],
         };
@@ -570,7 +563,7 @@ mod tests {
         assert!(entry.contains("linux   /EFI/graft/gen-3/vmlinuz"));
         assert!(entry.contains("initrd  /EFI/graft/gen-3/initrd.img"));
         assert!(entry.contains(
-            "options root=UUID=00000000-0000-0000-0000-000000000001 rootfstype=btrfs rootflags=subvol=@graft-gen-3 rw init=/sbin/init quiet"
+            "options root=UUID=00000000-0000-0000-0000-000000000001 rootfstype=btrfs rootflags=subvol=@graft-gen-3 rw init=/init quiet"
         ));
     }
 }

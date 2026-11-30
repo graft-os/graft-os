@@ -1,15 +1,14 @@
 -- GraftOS VM smoke test (used by `tests/vm-test.sh`)
--- Boots a systemd disk rootfs through the Stage-1 switch_root initrd in QEMU and checks
--- build-time activation (alternatives, sysusers, modules.dep), users and declared services.
+-- Boots an Alpine musl disk rootfs through the Stage-1 switch_root initrd into graft-init
+-- in QEMU and checks build-time activation (modules.dep), accounts and declared services.
 
-import debian from registry.debian { release = "trixie", arch = "x86_64" }
+import alpine from registry.alpine { release = "3.21", arch = "x86_64" }
 
 let default = system {
   hostname = "graft-vmtest",
-  init = "systemd",
   timezone = "Asia/Seoul",
 
-  kernel = debian.linux-image-amd64,
+  kernel = alpine.linux-virt,
   kernel_modules = {
     initrd = [ "virtio_blk", "virtio_pci", "ext4" ],
     boot   = [],
@@ -22,26 +21,19 @@ let default = system {
     kernel_params = [ "console=ttyS0" ],
   },
 
-  base = compose debian.{
-    systemd,
-    systemd-sysv,
-    udev,
-    dbus,
-    busybox-static,
-    bash,
-    coreutils,
-    util-linux,
+  base = compose alpine.{
+    alpine-baselayout,
+    busybox,
+    busybox-binsh,
+    musl,
     kmod,
-    mawk,
-    vim-tiny,
-    login,
-    passwd,
-    liblzma5,
+    tzdata,
   },
 
   users = {
     tester = {
       uid = 1000,
+      shell = "/bin/sh",
       groups = [ "wheel" ],
       is_normal_user = true,
       initial_password = "test",
@@ -58,6 +50,6 @@ let default = system {
   },
 
   files = {
-    "/usr/local/sbin/graft-vmtest" = "#!/bin/sh\nexec > /dev/ttyS0 2>&1\nok() { echo \"GRAFT-VMTEST PASS: $1\"; }\nbad() { echo \"GRAFT-VMTEST FAIL: $1\"; }\ncheck() { n=\"$1\"; shift; if \"$@\" >/dev/null 2>&1; then ok \"$n\"; else bad \"$n\"; fi; }\ncheck awk-alternative sh -c 'echo x | awk \"{print}\"'\ncheck vi-alternative test -L /usr/bin/vi\ncheck usrmerge-bin test -L /bin\ncheck login-shell test -x /bin/bash\ncheck passwd-uses-shadow sh -c 'grep -q \"^tester:x:\" /etc/passwd'\ncheck modprobe-runtime modprobe -n -v ext4\ncheck messagebus-user getent passwd messagebus\ncheck shadow-group getent group shadow\ncheck tester-password grep -q '^tester:.6.' /etc/shadow\ncheck ld-so-cache test -s /etc/ld.so.cache\ncheck modules-dep sh -c 'test -s /usr/lib/modules/$(uname -r)/modules.dep'\ncheck dbus-active systemctl is-active dbus.service\ncheck timezone sh -c 'readlink /etc/localtime | grep -q Asia/Seoul'\necho GRAFT-VMTEST DONE\nsystemctl poweroff\n",
+    "/usr/local/sbin/graft-vmtest" = "#!/bin/sh\nexec > /dev/ttyS0 2>&1\nok() { echo \"GRAFT-VMTEST PASS: $1\"; }\nbad() { echo \"GRAFT-VMTEST FAIL: $1\"; }\ncheck() { n=\"$1\"; shift; if \"$@\" >/dev/null 2>&1; then ok \"$n\"; else bad \"$n\"; fi; }\ncheck pid1-graft-init sh -c 'test \"$(readlink /proc/1/exe)\" = /init || grep -q graft-init /proc/1/cmdline'\ncheck no-systemd sh -c '! test -e /usr/lib/systemd/systemd'\ncheck busybox-sh test -x /bin/sh\ncheck passwd-uses-shadow sh -c 'grep -q \"^tester:x:\" /etc/passwd'\ncheck wheel-member sh -c 'grep -q \"^wheel:.*tester\" /etc/group'\ncheck shadow-group grep -q '^shadow:' /etc/group\ncheck tester-password grep -q '^tester:.6.' /etc/shadow\ncheck modprobe-runtime modprobe -n -v ext4\ncheck modules-dep sh -c 'test -s /lib/modules/$(uname -r)/modules.dep'\ncheck timezone sh -c 'readlink /etc/localtime | grep -q Asia/Seoul'\necho GRAFT-VMTEST DONE\ngraft-ctl poweroff\n",
   },
 }

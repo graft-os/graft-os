@@ -3,7 +3,7 @@ name = "graft-os"
 version = "0.4.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Declarative immutable Linux distribution builder powered by graft (Debian Trixie Rootstock + UEFI ISO + declarative service manager)"
+description = "Declarative immutable Linux distribution builder powered by graft (Alpine musl Rootstock, graft-init PID 1, UEFI ISO)"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

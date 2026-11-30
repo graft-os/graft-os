@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # GraftOS VM smoke test: build systems/vm-test.graft, pack its disk rootfs into an ext4 image,
-# boot it in QEMU through the Stage-1 switch_root initrd and check the in-guest results.
+# boot it in QEMU through the Stage-1 switch_root initrd into graft-init and check the
+# in-guest results.
 #
 # Needs: cargo, qemu-system-x86_64, mke2fs (e2fsprogs). On NixOS:
 #   nix shell nixpkgs#qemu_kvm nixpkgs#e2fsprogs -c tests/vm-test.sh
@@ -12,8 +13,8 @@ export GRAFT_OS_STATE="$WORK/state"
 QEMU="${QEMU:-qemu-system-x86_64}"
 MKE2FS="${MKE2FS:-mke2fs}"
 
-cargo build -q -p graft-os
-./target/debug/graft-os switch systems/vm-test.graft
+cargo build -q -p graft-os -p graft-init
+./target/debug/graft-os switch systems/vm-test.graft --init-bin target/debug/graft-init
 GEN="$GRAFT_OS_STATE/current"
 
 echo "==> Creating ext4 disk image from $GEN/rootfs"
@@ -27,7 +28,7 @@ KVM=()
 timeout 300 "$QEMU" "${KVM[@]}" -m 1536 -nographic -no-reboot \
   -kernel "$GEN/vmlinuz" -initrd "$GEN/initrd.img" \
   -drive "file=$WORK/disk.img,format=raw,if=virtio" \
-  -append "root=/dev/vda rootfstype=ext4 rw init=/sbin/init console=ttyS0 panic=-1" \
+  -append "root=/dev/vda rootfstype=ext4 rw init=/init console=ttyS0 panic=-1" \
   </dev/null | tee "$WORK/console.log" || true
 
 echo

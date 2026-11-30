@@ -6,7 +6,7 @@ use crate::generations::{
     now_unix, save_manifest, GenerationManifest, GenerationStore, IsolatedAppRecord,
 };
 use crate::services;
-use crate::systemd;
+use crate::etc;
 use graft::builder;
 use graft::lang::eval::{EnvSpec, PkgRef, SystemSpec};
 use graft::registry::{self, solver, PackageMeta, RegistryIndex};
@@ -35,26 +35,16 @@ pub struct BuildSystemOptions {
 struct RootfsMeta {
     special_modes: BTreeMap<String, u32>,
     owners: BTreeMap<String, (u64, u64)>,
-    scripts: Vec<activate::MaintScript>,
 }
 
 impl RootfsMeta {
-    fn absorb(&mut self, cas: &Store, env: &LockedEnv, prefix: &str, with_scripts: bool) {
+    fn absorb(&mut self, cas: &Store, env: &LockedEnv, prefix: &str) {
         for lp in &env.packages {
             for (k, v) in cas.load_package_special_modes(&lp.sha256) {
                 self.special_modes.insert(format!("{}{}", prefix, k), v);
             }
             for (k, v) in cas.load_package_owners(&lp.sha256) {
                 self.owners.insert(format!("{}{}", prefix, k), v);
-            }
-            if with_scripts {
-                let pi = cas.package_meta_dir(&lp.sha256).join("postinst");
-                if pi.exists() {
-                    self.scripts.push(activate::MaintScript {
-                        package: lp.name.clone(),
-                        postinst: pi,
-                    });
-                }
             }
         }
     }
@@ -69,12 +59,12 @@ pub struct BuiltGeneration {
 }
 
 /// Builds a complete, bootable GraftOS generation from a declarative `SystemSpec`:
-/// 1. Siphons Rootstock userland (`Debian 13 Trixie` or Alpine/Arch) + optional firmware into CAS
+/// 1. Siphons the Rootstock userland + optional firmware into CAS
 /// 2. Siphons kernel `vmlinuz` AND `/usr/lib/modules/<kver>` into the rootfs
 /// 3. Embeds cross-distro `isolate(...)` apps (CLI + GUI `.desktop`/icons) + custom `builds` (e.g. `shady`, `shady-mcp`)
-/// 4. Compiles declarative services, systemd units, users, fstab, timezone, locales, and `graft-activate`
+/// 4. Compiles declarative services, users, fstab, timezone, locales, and graft-init as PID 1
 /// 5. Produces either:
-///    - **Disk RootFS mode** (`init = "systemd"` or `filesystems` declared): full `rootfs/` + Stage-1 `switch_root` `initrd.img`
+///    - **Disk RootFS mode** (`filesystems` declared): full `rootfs/` + Stage-1 `switch_root` `initrd.img`
 ///    - **RAM Initramfs mode** (minimal/live): reproducible pure-Rust `initramfs.cpio.gz`
 pub fn build_system_generation(
     spec: &SystemSpec,
@@ -118,8 +108,8 @@ pub fn build_system_generation(
         "==> [1/6] Resolving Rootstock base ({})...",
         base_spec.domain
     );
-    let base_locked = resolver.env_full("rootstock", &base_spec, true)?;
-    meta.absorb(cas, &base_locked, "", true);
+    let base_locked = resolver.env("rootstock", &base_spec)?;
+    meta.absorb(cas, &base_locked, "");
     lockfile
         .environments
         .insert("rootstock".to_string(), base_locked.clone());
@@ -135,7 +125,7 @@ pub fn build_system_generation(
             fw_env.packages.len()
         );
         let fw_locked = resolver.env("firmware", fw_env)?;
-        meta.absorb(cas, &fw_locked, "", true);
+        meta.absorb(cas, &fw_locked, "");
         let (_, fw_rootfs) = cas.materialize_fhs_env(&fw_locked.domain, &fw_locked.packages)?;
         copy_rootfs_into_staging(&fw_rootfs, &stage_rootfs)?;
         lockfile.environments.insert("firmware".to_string(), fw_locked);
@@ -221,51 +211,22 @@ pub fn build_system_generation(
             .map_err(|e| format!("install /graft/bin/graft-exec: {}", e))?;
         let _ = fs::set_permissions(&exec_dst, fs::Permissions::from_mode(0o755));
 
-        // Provision unprivileged userns sysctl + AppArmor profile for bwrap
+        // Provision unprivileged userns sysctl for bwrap
         let sysctl_p = stage_rootfs.join("etc/sysctl.d/90-graft-userns.conf");
         if let Some(parent) = sysctl_p.parent() {
             let _ = fs::create_dir_all(parent);
         }
         fsx::write(&sysctl_p, graft::runtime::sandbox::render_userns_sysctl())
             .map_err(|e| format!("write 90-graft-userns.conf: {}", e))?;
-        let aa_p = stage_rootfs.join("etc/apparmor.d/graft-bwrap");
-        if let Some(parent) = aa_p.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        fsx::write(&aa_p, graft::runtime::sandbox::render_bwrap_apparmor_profile())
-            .map_err(|e| format!("write apparmor graft-bwrap: {}", e))?;
     }
     if any_host_shell {
-        if spec.init == "systemd" {
-            let unit_dir = stage_rootfs.join("usr/lib/systemd/user");
-            fs::create_dir_all(&unit_dir).map_err(|e| format!("mkdir systemd user dir: {}", e))?;
-            fsx::write(
-                unit_dir.join("graft-hostd.socket"),
-                graft::runtime::sandbox::render_hostd_systemd_socket(),
-            )
-            .map_err(|e| format!("write graft-hostd.socket: {}", e))?;
-            fsx::write(
-                unit_dir.join("graft-hostd.service"),
-                graft::runtime::sandbox::render_hostd_systemd_service("/graft/bin/graft-exec"),
-            )
-            .map_err(|e| format!("write graft-hostd.service: {}", e))?;
-            let wants = stage_rootfs.join("etc/systemd/user/sockets.target.wants");
-            fs::create_dir_all(&wants).map_err(|e| format!("mkdir sockets.target.wants: {}", e))?;
-            let link = wants.join("graft-hostd.socket");
-            if link.symlink_metadata().is_ok() {
-                let _ = fs::remove_file(&link);
-            }
-            symlink("/usr/lib/systemd/user/graft-hostd.socket", &link)
-                .map_err(|e| format!("enable graft-hostd.socket: {}", e))?;
-        } else {
-            let autostart = stage_rootfs.join("etc/xdg/autostart");
-            fs::create_dir_all(&autostart).map_err(|e| format!("mkdir autostart: {}", e))?;
-            fsx::write(
-                autostart.join("graft-hostd.desktop"),
-                graft::runtime::sandbox::render_hostd_xdg_autostart("/graft/bin/graft-exec"),
-            )
-            .map_err(|e| format!("write graft-hostd.desktop: {}", e))?;
-        }
+        let autostart = stage_rootfs.join("etc/xdg/autostart");
+        fs::create_dir_all(&autostart).map_err(|e| format!("mkdir autostart: {}", e))?;
+        fsx::write(
+            autostart.join("graft-hostd.desktop"),
+            graft::runtime::sandbox::render_hostd_xdg_autostart("/graft/bin/graft-exec"),
+        )
+        .map_err(|e| format!("write graft-hostd.desktop: {}", e))?;
     }
 
     let mut app_records = Vec::new();
@@ -322,7 +283,7 @@ pub fn build_system_generation(
                 )?;
             let embedded_dir = stage_rootfs.join("graft/apps").join(&act_hash);
             copy_rootfs_into_staging(&act_rootfs, &embedded_dir)?;
-            meta.absorb(cas, &app_locked, &format!("graft/apps/{}/", act_hash), false);
+            meta.absorb(cas, &app_locked, &format!("graft/apps/{}/", act_hash));
             let app_prefix = format!("/graft/apps/{}", act_hash);
             let spec_dir_host = embedded_dir.join(".graft-specs");
             let spec_dir_runtime = format!("{}/.graft-specs", app_prefix);
@@ -347,7 +308,7 @@ pub fn build_system_generation(
         } else {
             let embedded_dir = stage_rootfs.join("graft/apps").join(&base_hash);
             copy_rootfs_into_staging(&base_rootfs, &embedded_dir)?;
-            meta.absorb(cas, &app_locked, &format!("graft/apps/{}/", base_hash), false);
+            meta.absorb(cas, &app_locked, &format!("graft/apps/{}/", base_hash));
             link_nix_store_paths(
                 &stage_rootfs,
                 &embedded_dir,
@@ -409,7 +370,7 @@ pub fn build_system_generation(
                 let embedded_dir = stage_rootfs.join("graft/apps").join(&app_hash);
                 copy_rootfs_into_staging(&tc_rootfs, &embedded_dir)?;
                 copy_rootfs_into_staging(&res.output_dir, &embedded_dir)?;
-                meta.absorb(cas, &tc_locked, &format!("graft/apps/{}/", app_hash), false);
+                meta.absorb(cas, &tc_locked, &format!("graft/apps/{}/", app_hash));
                 let out_bins = list_bins(&res.output_dir);
                 let exposed =
                     install_in_os_shims(&stage_rootfs, &embedded_dir, &app_hash, Some(&out_bins))?;
@@ -428,11 +389,10 @@ pub fn build_system_generation(
         eprintln!("==> [4/6] No custom source builds declared");
     }
 
-    // 5. Compile declarative services, systemd/users/fstab/locale/timezone, files & PID 1
+    // 5. Compile declarative services, users/fstab/locale/timezone, files & PID 1
     eprintln!(
-        "==> [5/6] Compiling {} service(s), init='{}', users={}, files={}...",
+        "==> [5/6] Compiling {} service(s), users={}, files={}...",
         spec.services.len(),
-        spec.init,
         spec.users.len(),
         spec.files.len()
     );
@@ -448,13 +408,7 @@ pub fn build_system_generation(
             )
         })
         .collect();
-    systemd::install_system_configuration(
-        &stage_rootfs,
-        spec,
-        &compiled_services,
-        gen_id,
-        kernel_release_dir.as_deref().or(kernel_ver.as_deref()),
-    )?;
+    etc::install_system_configuration(&stage_rootfs, spec)?;
     write_declarative_etc(
         &stage_rootfs,
         spec,
@@ -464,32 +418,22 @@ pub fn build_system_generation(
         &service_names,
     )?;
 
-    let disk_rootfs = spec.init == "systemd" || !spec.filesystems.is_empty();
-    if !disk_rootfs {
-        install_init(&stage_rootfs, spec, opts.init_bin.as_deref())?;
-    }
+    // graft-init is PID 1 for both the RAM initramfs and the disk rootfs
+    let disk_rootfs = !spec.filesystems.is_empty();
+    install_init(&stage_rootfs, spec, opts.init_bin.as_deref())?;
 
-    // 5b. Build-time activation: replay postinst alternatives + depmod/ldconfig/locales/caches
-    eprintln!(
-        "==> [5b/6] Build-time activation ({} maintainer script(s))...",
-        meta.scripts.len()
-    );
+    // 5b. Build-time activation: depmod/ldconfig/CA bundle/schemas/caches
+    eprintln!("==> [5b/6] Build-time activation...");
     let act = activate::activate_at_build_time(
         &stage_rootfs,
         &tmp_dir.join("activate"),
-        &meta.scripts,
         kernel_release_dir.as_deref(),
     )?;
     if let Some(ref why) = act.skipped_reason {
-        eprintln!(
-            "    [warn] build-time activation skipped: {} (first-boot graft-activate will run instead)",
-            why
-        );
+        eprintln!("    [warn] build-time activation skipped: {}", why);
     } else {
         eprintln!(
-            "    replayed {} postinst script(s), {} alternative(s), activation session: {}",
-            act.postinst_run,
-            act.alternatives.len(),
+            "    activation session: {}",
             if act.session_ok { "ok" } else { "failed" }
         );
         if act.session_ok {
@@ -500,8 +444,8 @@ pub fn build_system_generation(
             .map_err(|e| format!("write activation marker: {}", e))?;
         }
     }
-    // Debian's /etc/shadow & /etc/gshadow are root:shadow 0640 (read by sgid `unix_chkpwd`,
-    // which screen lockers use to authenticate).
+    // /etc/shadow & /etc/gshadow are root:shadow 0640 when the rootfs has a `shadow` group
+    // (read by sgid helpers such as `unix_chkpwd`, which screen lockers use to authenticate).
     if let Some(shadow_gid) = lookup_group_gid(&stage_rootfs, "shadow") {
         for f in ["etc/shadow", "etc/gshadow"] {
             if stage_rootfs.join(f).exists() {
@@ -546,7 +490,6 @@ pub fn build_system_generation(
         id: gen_id,
         created_unix: now_unix(),
         hostname: spec.hostname.clone(),
-        init_mode: spec.init.clone(),
         disk_rootfs,
         timezone: spec.timezone.clone(),
         rootstock_domain: spec.base.domain.to_string(),
@@ -561,7 +504,6 @@ pub fn build_system_generation(
         builds: built_names,
         users: spec.users.keys().cloned().collect(),
         services: service_names,
-        enable_units: spec.enable_units.clone(),
         kernel_params: spec
             .bootloader
             .as_ref()
@@ -571,7 +513,6 @@ pub fn build_system_generation(
         root_fs_type: root_fs_spec.map(|f| f.fs_type.clone()),
         special_modes: meta.special_modes,
         owners: meta.owners,
-        alternatives: act.alternatives,
         build_time_activation: act.session_ok,
         declarative_files: spec.files.keys().cloned().collect(),
     };
@@ -735,7 +676,7 @@ done
 ROOT_DEV=""
 ROOT_FSTYPE=""
 ROOT_FLAGS=""
-INIT_BIN="/sbin/init"
+INIT_BIN="/init"
 
 for arg in $(cat /proc/cmdline); do
   case "$arg" in
@@ -836,16 +777,11 @@ pub(crate) fn install_build_output_into_rootfs(out_dir: &Path, rootfs: &Path) ->
     let usr_local = rootfs.join("usr/local");
     copy_rootfs_into_staging(out_dir, &usr_local)?;
 
-    // Mirror Wayland sessions (e.g. `shady.desktop`, `shady-safe.desktop`) into `/usr/share/wayland-sessions`
-    // so GDM automatically offers them on the login screen!
+    // Mirror Wayland sessions (e.g. `shady.desktop`) into `/usr/share/wayland-sessions` so
+    // display managers offer them on the login screen.
     let ws_src = out_dir.join("share/wayland-sessions");
     if ws_src.exists() {
         copy_rootfs_into_staging(&ws_src, &rootfs.join("usr/share/wayland-sessions"))?;
-    }
-    // Mirror systemd user targets (e.g. `shady-session.target`) into `/usr/lib/systemd/user`
-    let su_src = out_dir.join("lib/systemd/user");
-    if su_src.exists() {
-        copy_rootfs_into_staging(&su_src, &rootfs.join("usr/lib/systemd/user"))?;
     }
     Ok(())
 }
@@ -932,10 +868,6 @@ impl<'a> EnvResolver<'a> {
         Some(env.clone())
     }
 
-    pub(crate) fn env(&mut self, key: &str, env: &EnvSpec) -> Result<LockedEnv, String> {
-        self.env_full(key, env, false)
-    }
-
     pub(crate) fn sandbox_env(
         &mut self,
         key: &str,
@@ -974,13 +906,10 @@ impl<'a> EnvResolver<'a> {
         })
     }
 
-    /// `with_essential`: for a Debian rootstock, also install every `Essential: yes` package
-    /// (bash/dash, coreutils, libc-bin, login, ...), which Debian never lists as dependencies.
-    fn env_full(&mut self, key: &str, env: &EnvSpec, with_essential: bool) -> Result<LockedEnv, String> {
-        let mut requested: Vec<String> = env.packages.iter().map(|p| p.name.clone()).collect();
-        let with_essential = with_essential && matches!(env.domain.provider.as_str(), "debian" | "ubuntu");
+    pub(crate) fn env(&mut self, key: &str, env: &EnvSpec) -> Result<LockedEnv, String> {
+        let requested: Vec<String> = env.packages.iter().map(|p| p.name.clone()).collect();
         if let Some(locked) = self
-            .locked(key, &env.domain.to_string(), &requested, with_essential)
+            .locked(key, &env.domain.to_string(), &requested, false)
             .filter(|l| l.variant.is_none())
         {
             eprintln!("    [lock] replaying {} ({} pkgs)", key, locked.packages.len());
@@ -994,13 +923,6 @@ impl<'a> EnvResolver<'a> {
         }
         let cas = self.cas;
         let index = self.index(&env.domain)?;
-        if with_essential {
-            for e in index.essential_packages() {
-                if !requested.contains(&e) {
-                    requested.push(e);
-                }
-            }
-        }
         let resolved = solver::resolve(index, &requested)?;
         let mut locked_pkgs: Vec<LockedPackage> = Vec::with_capacity(resolved.packages.len());
         for meta in &resolved.packages {
@@ -1065,7 +987,7 @@ pub(crate) fn list_bins(out_dir: &Path) -> Vec<String> {
     bins
 }
 
-/// Wayland session files / systemd user units of a foreign-ABI build, rewritten to its shims.
+/// Wayland session files of a foreign-ABI build, rewritten to its shims.
 fn install_isolated_build_sessions(
     out_dir: &Path,
     rootfs: &Path,
@@ -1081,26 +1003,16 @@ fn install_isolated_build_sessions(
             fsx::write(dst.join(e.file_name()), content).map_err(|e| e.to_string())?;
         }
     }
-    let su_src = out_dir.join("lib/systemd/user");
-    if let Ok(rd) = fs::read_dir(&su_src) {
-        let dst = rootfs.join("usr/lib/systemd/user");
-        fs::create_dir_all(&dst).map_err(|e| e.to_string())?;
-        for e in rd.flatten() {
-            let Ok(mut content) = fs::read_to_string(e.path()) else { continue };
-            content = rewrite_exec_lines(&content, exposed);
-            fsx::write(dst.join(e.file_name()), content).map_err(|e| e.to_string())?;
-        }
-    }
     Ok(())
 }
 
-/// Points `Exec=`/`ExecStart=` lines at `/usr/local/bin/<bin>` shims for exposed binaries.
+/// Points `Exec=`/`TryExec=` lines at `/usr/local/bin/<bin>` shims for exposed binaries.
 fn rewrite_exec_lines(content: &str, exposed: &[String]) -> String {
     let mut out = String::new();
     for line in content.lines() {
         let mut l = line.to_string();
         if let Some((key, val)) = line.split_once('=') {
-            if matches!(key.trim(), "Exec" | "TryExec" | "ExecStart" | "ExecStartPre") {
+            if matches!(key.trim(), "Exec" | "TryExec") {
                 let mut parts = val.trim().splitn(2, ' ');
                 let cmd = parts.next().unwrap_or("");
                 let rest = parts.next();
@@ -1219,7 +1131,7 @@ fn ensure_bootable_fhs_layout(rootfs: &Path) -> Result<(), String> {
         fs::create_dir_all(rootfs.join(dir)).map_err(|e| format!("mkdir {}: {}", dir, e))?;
     }
 
-    // Ensure `/lib64/ld-linux-x86-64.so.2` exists for Debian Trixie glibc binaries!
+    // Ensure `/lib64/ld-linux-x86-64.so.2` exists when the rootfs carries a multiarch glibc
     let ld_dst = rootfs.join("lib64/ld-linux-x86-64.so.2");
     if ld_dst.symlink_metadata().is_err() {
         for cand in [
@@ -1284,26 +1196,15 @@ fn ensure_bootable_fhs_layout(rootfs: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Installs `/usr/local/bin` shims for an isolated app embedded at `<apps_root>/<app_hash>`
-/// (`/graft/apps` in GraftOS images, `/opt/graft/apps` for `graft-os adopt`) via the unified
-/// `graft::runtime::launch` renderer.
+/// Installs `/usr/local/bin` shims for an isolated app embedded at `/graft/apps/<app_hash>`
+/// via the unified `graft::runtime::launch` renderer.
 pub(crate) fn install_in_os_shims(
     os_rootfs: &Path,
     embedded_dir: &Path,
     app_hash: &str,
     only: Option<&[String]>,
 ) -> Result<Vec<String>, String> {
-    install_in_os_shims_at(os_rootfs, embedded_dir, "/graft/apps", app_hash, only)
-}
-
-pub(crate) fn install_in_os_shims_at(
-    os_rootfs: &Path,
-    embedded_dir: &Path,
-    apps_root: &str,
-    app_hash: &str,
-    only: Option<&[String]>,
-) -> Result<Vec<String>, String> {
-    let app_prefix = format!("{}/{}", apps_root, app_hash);
+    let app_prefix = format!("/graft/apps/{}", app_hash);
     let shim_dir = os_rootfs.join("usr/local/bin");
     graft::runtime::launch::write_app_shims(
         &shim_dir,
@@ -1367,7 +1268,7 @@ fn write_declarative_etc(
 ) -> Result<(), String> {
     fsx::write(rootfs.join("etc/hostname"), format!("{}\n", spec.hostname))
         .map_err(|e| format!("write /etc/hostname: {}", e))?;
-    // The hostname must resolve (sudo, hostname -f): Debian's installer adds `127.0.1.1 <host>`
+    // The hostname must resolve (sudo, hostname -f): add `127.0.1.1 <host>`
     let hosts_path = rootfs.join("etc/hosts");
     let hosts = with_hostname_entry(
         &fs::read_to_string(&hosts_path).unwrap_or_default(),
@@ -1378,7 +1279,6 @@ fn write_declarative_etc(
     let os_release = format!(
         "NAME=\"GraftOS\"\n\
          ID=graftos\n\
-         ID_LIKE=debian\n\
          PRETTY_NAME=\"GraftOS (Rootstock: {})\"\n\
          VERSION_ID=\"0.4-gen{}\"\n\
          HOME_URL=\"https://github.com/graft-os\"\n",
@@ -1388,9 +1288,8 @@ fn write_declarative_etc(
         .map_err(|e| format!("write /etc/os-release: {}", e))?;
 
     let mut gen_txt = format!(
-        "  Generation : #{}\n  Init       : {}\n  Rootstock  : {}\n  Kernel     : {}\n",
+        "  Generation : #{}\n  Init       : graft-init\n  Rootstock  : {}\n  Kernel     : {}\n",
         gen_id,
-        spec.init,
         spec.base.domain,
         kernel_ver.unwrap_or("external")
     );
