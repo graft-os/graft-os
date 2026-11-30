@@ -279,7 +279,7 @@ pub fn build_system_generation(
             cas.materialize_fhs_env(&app_locked.domain, &app_locked.packages)?;
 
         // Only expose binaries shipped by the requested (root) packages, never those of their
-        // dependency closure (e.g. Arch glibc's `ldd`/`locale`/`iconv` must not shadow Debian's).
+        // dependency closure (e.g. Arch glibc's `ldd`/`locale`/`iconv` must not shadow the Rootstock's).
         let mut wanted_bins: Vec<String> = Vec::new();
         for lp in &app_locked.packages {
             if app_locked.roots.contains(&lp.name) {
@@ -374,8 +374,8 @@ pub fn build_system_generation(
                     if res.cached { "cached" } else { "fresh" }
                 );
             } else {
-                // Built against a different ABI domain (e.g. Arch toolchain on a Debian
-                // Rootstock): linking it into /usr/local would load Debian's libraries.
+                // Built against a different ABI domain (e.g. Arch glibc toolchain on the Alpine
+                // musl Rootstock): linking it into /usr/local would load the Rootstock's libraries.
                 // Embed it together with its toolchain runtime as an isolated app instead.
                 let (tc_hash, tc_rootfs) =
                     cas.materialize_fhs_env(&tc_locked.domain, &tc_locked.packages)?;
@@ -1103,7 +1103,7 @@ fn lookup_group_gid(rootfs: &Path, group: &str) -> Option<u64> {
         })
 }
 
-/// Resolves a Debian/Alpine kernel package — if it's a metapackage like `linux-image-cloud-amd64`
+/// Resolves a kernel package — if it's a metapackage (e.g. Debian's `linux-image-cloud-amd64`)
 /// or `linux-image-amd64`, follows its `linux-image-6.*` dependency to the actual kernel image package!
 fn resolve_kernel_meta(index: &RegistryIndex, kref: &PkgRef) -> Result<PackageMeta, String> {
     let hyphenated = kref.name.replace('_', "-");

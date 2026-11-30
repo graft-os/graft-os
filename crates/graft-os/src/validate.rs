@@ -273,7 +273,7 @@ mod tests {
 
     fn spec_of(src: &str) -> SystemSpec {
         let full = format!(
-            "import debian from registry.debian {{ release = \"trixie\", arch = \"x86_64\" }}\n{}",
+            "import alpine from registry.alpine {{ release = \"3.21\", arch = \"x86_64\" }}\n{}",
             src
         );
         let (_, out) = lang::check_and_eval(&full).expect("eval");
@@ -288,7 +288,7 @@ mod tests {
         let s = spec_of(
             r#"let default = system {
                 hostname = "graft-box",
-                base = compose debian.{ bash },
+                base = compose alpine.{ busybox },
                 files = { "/etc/motd" = "hi" },
                 vars = { EDITOR = "vi" },
                 services = {
@@ -307,7 +307,7 @@ mod tests {
             r#"let default = system {
                 hostname = "-bad_host",
                 init = "sytemd",
-                base = compose debian.{ bash },
+                base = compose alpine.{ busybox },
                 files = { "etc/relative" = "x", "/etc/../shadow" = "y" },
                 vars = { "MY-VAR" = "1" },
                 services = {
@@ -331,7 +331,7 @@ mod tests {
         let s = spec_of(
             r#"let default = system {
                 hostname = "box",
-                base = compose debian.{ bash },
+                base = compose alpine.{ busybox },
                 services = { "../evil" = { exec = "x", description = "a|b" } },
             }"#,
         );

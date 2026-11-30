@@ -1,7 +1,8 @@
 use crate::generations::{GenerationManifest, GenerationStore};
 use fatfs::{format_volume, FileSystem, FormatVolumeOptions, FsOptions};
+use crate::image::{BuildSystemOptions, EnvResolver};
+use graft::lang::eval::{EnvSpec, PkgRef};
 use graft::lang::types::AbiDomain;
-use graft::registry;
 use graft::store::{sha256_hex, Store};
 use std::collections::BTreeMap;
 use std::fs;
@@ -12,7 +13,8 @@ const SECTOR_SIZE: usize = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bootloader {
-    /// GRUB UEFI (`grub-efi-amd64-bin` siphoned from Debian Trixie -> multi-generation GRUB menu!)
+    /// GRUB UEFI built with the Rootstock's own `grub-mkimage` (Alpine `grub` + `grub-efi`),
+    /// with a multi-generation menu
     Grub,
     /// Direct UEFI Linux EFI Stub (`vmlinuz` installed directly as `/EFI/BOOT/BOOTX64.EFI` + `startup.nsh`)
     EfiStub,
@@ -21,7 +23,7 @@ pub enum Bootloader {
 impl Bootloader {
     pub fn label(&self) -> &'static str {
         match self {
-            Bootloader::Grub => "grub (UEFI GRUB from Debian Trixie)",
+            Bootloader::Grub => "grub (UEFI GRUB built from Alpine grub-efi)",
             Bootloader::EfiStub => "efi-stub (Direct Linux UEFI Stub)",
         }
     }
@@ -87,9 +89,13 @@ pub fn build_bootable_iso(
 
     match bootloader {
         Bootloader::Grub => {
-            eprintln!("==> Siphoning GRUB UEFI bootloader from Debian Trixie (grub-efi-amd64-signed)...");
-            let grub_efi_bytes = fetch_debian_grub_efi(cas)?;
+            let domain = bootloader_domain(&target_manifest.rootstock_domain);
+            eprintln!("==> Building UEFI GRUB with grub-mkimage from {} (grub, grub-efi)...", domain);
+            let grub_efi_bytes = build_grub_efi(cas, &domain)?;
             let grub_cfg = render_grub_cfg(&all_gens, target_gen_id);
+            // Only the ISO9660 volume carries this file: GRUB's embedded config searches for it
+            // so `root` is the volume holding the kernels, not the El Torito ESP image.
+            iso_files.push((GRUB_MARKER.to_string(), b"GraftOS\n".to_vec()));
 
             // Put GRUB at /EFI/BOOT/BOOTX64.EFI and grub.cfg in standard search locations inside ESP & ISO
             esp_files.push(("EFI/BOOT/BOOTX64.EFI".to_string(), grub_efi_bytes.clone()));
@@ -113,7 +119,7 @@ pub fn build_bootable_iso(
         }
         Bootloader::EfiStub => {
             eprintln!("==> Configuring direct UEFI Linux EFI Stub bootloader...");
-            // Debian Trixie Linux kernels have CONFIG_EFI_STUB=y, so vmlinuz IS a valid PE/COFF EFI binary!
+            // Distribution kernels (Alpine's included) have CONFIG_EFI_STUB=y: vmlinuz is a valid PE/COFF EFI binary
             let startup_nsh = format!(
                 "\\EFI\\BOOT\\BOOTX64.EFI initrd=\\INITRD.GZ console=tty0 console=ttyS0 rdinit=/init # GraftOS gen #{}\r\n",
                 target_gen_id
@@ -161,54 +167,97 @@ pub fn build_bootable_iso(
     })
 }
 
-pub(crate) fn fetch_debian_grub_efi(cas: &Store) -> Result<Vec<u8>, String> {
-    // Prefer Debian's monolithic CD/ISO UEFI GRUB (`gcdx64.efi.signed` / `gcdx64.efi`), then `grubx64.efi*`
-    fetch_debian_file(
-        cas,
-        &["grub-efi-amd64-signed", "grub-efi-amd64-unsigned"],
-        &[
-            "usr/lib/grub/x86_64-efi-signed/gcdx64.efi.signed",
-            "usr/lib/grub/x86_64-efi-signed/grubx64.efi.signed",
-            "usr/lib/grub/x86_64-efi/monolithic/gcdx64.efi",
-            "usr/lib/grub/x86_64-efi/monolithic/grubx64.efi",
-        ],
-    )
+/// ISO9660-only marker file located by GRUB's embedded config.
+const GRUB_MARKER: &str = "BOOT/GRAFTOS.ID";
+
+/// Modules linked into the standalone GRUB image (CD/ESP boot, linux loader, menu, console).
+const GRUB_MODULES: &[&str] = &[
+    "iso9660", "fat", "part_gpt", "part_msdos", "normal", "linux", "boot", "configfile", "search",
+    "search_fs_file", "echo", "ls", "cat", "test", "all_video", "efi_gop", "efi_uga", "gfxterm",
+    "font", "gzio", "xzio", "serial", "terminal",
+];
+
+/// The Alpine domain whose `grub` builds the bootloader: the generation's own Rootstock when it
+/// is Alpine, else Alpine 3.21.
+fn bootloader_domain(rootstock: &str) -> AbiDomain {
+    let parts: Vec<&str> = rootstock.split(':').collect();
+    let (release, arch) = match parts.as_slice() {
+        ["alpine", rel, arch, ..] => (rel.to_string(), arch.to_string()),
+        _ => ("3.21".to_string(), "x86_64".to_string()),
+    };
+    AbiDomain {
+        provider: "alpine".into(),
+        release,
+        arch,
+        repos: Default::default(),
+    }
 }
 
-/// Fetches the first of `packages` found in Debian trixie (x86_64) into the CAS and returns the
-/// first of `paths` present inside it.
-pub(crate) fn fetch_debian_file(
-    cas: &Store,
-    packages: &[&str],
-    paths: &[&str],
-) -> Result<Vec<u8>, String> {
-    let domain = AbiDomain {
-        provider: "debian".into(),
-        release: "trixie".into(),
-        arch: "x86_64".into(),
-        repos: Default::default(),
+/// Builds a standalone `BOOTX64.EFI` with the Rootstock's `grub-mkimage`, run inside a `bwrap`
+/// sandbox over the materialized Alpine environment (no host GRUB tools, nothing prebuilt).
+pub(crate) fn build_grub_efi(cas: &Store, domain: &AbiDomain) -> Result<Vec<u8>, String> {
+    let opts = BuildSystemOptions {
+        base_dir: PathBuf::from("."),
+        init_bin: None,
+        exec_bin: None,
+        refresh: false,
+        skip_kernel: true,
+        lock: None,
     };
-    let index = registry::load_registry_index(&domain, &cas.root, false)?;
-    let meta = packages
-        .iter()
-        .find_map(|p| index.get_latest(p))
-        .ok_or_else(|| format!("none of {:?} found in debian:trixie", packages))?
-        .clone();
-    let locked = cas.fetch_and_store_package(&meta, None)?;
-    let pkg_dir = cas.package_dir(&locked.sha256);
-    for rel in paths {
-        let p = pkg_dir.join(rel);
-        if p.exists() {
-            eprintln!("    extracted /{} from {}", rel, meta.name);
-            return fs::read(&p).map_err(|e| format!("read {}: {}", p.display(), e));
-        }
+    let mut resolver = EnvResolver::new(cas, &opts);
+    let env = EnvSpec {
+        domain: domain.clone(),
+        packages: ["grub", "grub-efi"]
+            .iter()
+            .map(|n| PkgRef {
+                domain: domain.clone(),
+                name: n.to_string(),
+                version_req: None,
+            })
+            .collect(),
+    };
+    let locked = resolver.env("bootloader", &env)?;
+    let (_, rootfs) = cas.materialize_fhs_env(&locked.domain, &locked.packages)?;
+
+    let work = std::env::temp_dir().join(format!("graft-grub-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).map_err(|e| format!("mkdir {}: {}", work.display(), e))?;
+    let early = format!(
+        "search --no-floppy --set=root --file /{m}\nset prefix=($root)/BOOT/GRUB\nconfigfile ($root)/BOOT/GRUB/GRUB.CFG\n",
+        m = GRUB_MARKER
+    );
+    fs::write(work.join("early.cfg"), early).map_err(|e| format!("write early.cfg: {}", e))?;
+
+    let status = std::process::Command::new("bwrap")
+        .args(["--unshare-all", "--die-with-parent", "--ro-bind"])
+        .arg(&rootfs)
+        .args(["/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--bind"])
+        .arg(&work)
+        .args(["/out", "--clearenv", "--setenv", "PATH", "/usr/bin:/bin:/usr/sbin:/sbin", "--"])
+        .args([
+            "grub-mkimage",
+            "-O",
+            "x86_64-efi",
+            "-d",
+            "/usr/lib/grub/x86_64-efi",
+            "-p",
+            "/BOOT/GRUB",
+            "-c",
+            "/out/early.cfg",
+            "-o",
+            "/out/BOOTX64.EFI",
+        ])
+        .args(GRUB_MODULES)
+        .status()
+        .map_err(|e| format!("failed to run bwrap for grub-mkimage (is bubblewrap installed?): {}", e))?;
+    if !status.success() {
+        let _ = fs::remove_dir_all(&work);
+        return Err(format!("grub-mkimage failed ({})", status));
     }
-    Err(format!(
-        "none of {:?} found inside {} ({})",
-        paths,
-        meta.name,
-        pkg_dir.display()
-    ))
+    let efi = fs::read(work.join("BOOTX64.EFI")).map_err(|e| format!("read BOOTX64.EFI: {}", e))?;
+    let _ = fs::remove_dir_all(&work);
+    eprintln!("    built BOOTX64.EFI ({:.1} KB, {} modules)", efi.len() as f64 / 1024.0, GRUB_MODULES.len());
+    Ok(efi)
 }
 
 fn render_grub_cfg(gens: &[GenerationManifest], default_id: u64) -> String {

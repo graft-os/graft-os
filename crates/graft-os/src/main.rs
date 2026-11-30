@@ -142,7 +142,7 @@ enum Commands {
         /// Optional generation ID to boot by default (defaults to current)
         #[arg(long)]
         gen: Option<u64>,
-        /// Bootloader mode: `grub` (Debian Trixie UEFI GRUB with multi-generation menu) or `efi-stub` (direct Linux UEFI Stub)
+        /// Bootloader mode: `grub` (UEFI GRUB built from Alpine grub-efi, multi-generation menu) or `efi-stub` (direct Linux UEFI Stub)
         #[arg(long, default_value = "grub")]
         bootloader: String,
         /// Output .iso file path
@@ -160,7 +160,6 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Deploy a built OS generation onto a real disk / Btrfs subvolume and register a systemd-boot entry
     /// Install a generation onto a GraftOS root filesystem (`<root>/graft/generations/<N>`,
     /// files deduplicated in `<root>/graft/store`) and add its systemd-boot entry. Only `/graft`,
     /// missing state dirs and the ESP are written, so `--root /` upgrades a running system
@@ -316,14 +315,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                         graft::registry::load_registry_index(&env.domain, &cas.root, refresh)?,
                     );
                 }
-                let mut names: Vec<String> = env.packages.iter().map(|p| p.name.clone()).collect();
-                if key == "rootstock" && matches!(env.domain.provider.as_str(), "debian" | "ubuntu") {
-                    for e in indices[&dkey].essential_packages() {
-                        if !names.contains(&e) {
-                            names.push(e);
-                        }
-                    }
-                }
+                let names: Vec<String> = env.packages.iter().map(|p| p.name.clone()).collect();
                 match graft::registry::solver::resolve(&indices[&dkey], &names) {
                     Ok(g) => {
                         let bytes: u64 = g.packages.iter().map(|p| p.size).sum();
@@ -476,7 +468,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 return Ok(ExitCode::SUCCESS);
             }
             if gens.is_empty() {
-                println!("No GraftOS generations built yet. Run `graft-os switch systems/minimal-debian.graft`.");
+                println!("No GraftOS generations built yet. Run `graft-os switch systems/minimal.graft`.");
                 return Ok(ExitCode::SUCCESS);
             }
             for m in gens {

@@ -162,7 +162,7 @@ impl Table {
     fn id_of(&self, name: &str) -> Option<u32> {
         self.rows.iter().find(|r| r[0] == name).and_then(|r| r.get(2)?.parse().ok())
     }
-    /// Highest free id in Debian's dynamic system range (999 downward, like adduser --system).
+    /// Highest free id in the dynamic system range (999 downward, like `adduser -S`).
     fn free_system_id(&self, other: &Table) -> u32 {
         (100..1000u32)
             .rev()
