@@ -526,6 +526,7 @@ pub fn build_system_generation(
             .unwrap_or_default(),
         root_device: root_fs_spec.map(|f| f.device.clone()),
         root_fs_type: root_fs_spec.map(|f| f.fs_type.clone()),
+        root_options: root_fs_spec.map(|f| f.options.clone()).unwrap_or_default(),
         special_modes: meta.special_modes,
         owners: meta.owners,
         build_time_activation: act.session_ok,
@@ -581,6 +582,8 @@ fn build_stage1_switch_root_initrd(
     out_path: &Path,
 ) -> Result<usize, String> {
     let mut wanted: Vec<String> = spec.kernel_modules.initrd.clone();
+    // `/etc` is an overlay of the generation's etc and its per-generation upper dir
+    wanted.push("overlay".to_string());
     for fs_spec in spec.filesystems.values() {
         if !matches!(fs_spec.fs_type.as_str(), "tmpfs" | "proc" | "sysfs" | "devtmpfs" | "swap") {
             wanted.push(fs_spec.fs_type.clone());
@@ -634,7 +637,7 @@ fn build_stage1_initrd(
     for applet in [
         "sh", "mount", "umount", "switch_root", "modprobe", "insmod", "sleep", "blkid", "findfs",
         "mkdir", "cat", "grep", "sed", "ls", "mdev", "echo", "poweroff", "reboot", "losetup",
-        "cp", "free", "awk", "head", "test", "[",
+        "cp", "free", "awk", "head", "test", "[", "readlink", "basename",
     ] {
         let _ = symlink("/bin/busybox", stage.join("bin").join(applet));
     }
@@ -685,7 +688,8 @@ done
 ROOT_DEV=""
 ROOT_FSTYPE=""
 ROOT_FLAGS=""
-INIT_BIN="/init"
+INIT_BIN=""
+GEN=""
 
 for arg in $(cat /proc/cmdline); do
   case "$arg" in
@@ -693,6 +697,7 @@ for arg in $(cat /proc/cmdline); do
     rootfstype=*) ROOT_FSTYPE="${{arg#rootfstype=}}" ;;
     rootflags=*) ROOT_FLAGS="${{arg#rootflags=}}" ;;
     init=*) INIT_BIN="${{arg#init=}}" ;;
+    graft.gen=*) GEN="${{arg#graft.gen=}}" ;;
   esac
 done
 
@@ -736,6 +741,41 @@ if ! mount $MOUNT_ARGS "$RESOLVED" /newroot; then
   echo "[graft-initrd] ERROR: failed mounting $RESOLVED. Dropping to emergency shell."
   exec /bin/sh
 fi
+
+# GraftOS generation layout: /graft/generations/<N>/root holds the immutable system. Bind its
+# top-level dirs read-only, overlay /etc with the generation's upper dir, boot its /init.
+[ -z "$GEN" ] && [ -L /newroot/graft/current ] && GEN="$(basename "$(readlink /newroot/graft/current)")"
+G="/graft/generations/$GEN/root"
+if [ -z "$INIT_BIN" ] && [ -n "$GEN" ] && [ -d "/newroot$G" ]; then
+  echo "[graft-initrd] Activating generation #$GEN"
+  ro_bind() {{
+    mkdir -p "$2"
+    mount --bind "$1" "$2" && mount -o remount,bind,ro "$2" \
+      || echo "[graft-initrd] warning: could not bind $1 on $2"
+  }}
+  for p in /newroot$G/*; do
+    n="${{p##*/}}"
+    case "$n" in
+      etc|graft|init|home|root|var|srv|mnt|media|tmp|proc|sys|dev|run|boot|lost+found) continue ;;
+    esac
+    [ -d "$p" ] && [ ! -L "$p" ] && ro_bind "$p" "/newroot/$n"
+  done
+  for n in apps bin; do
+    [ -d "/newroot$G/graft/$n" ] && ro_bind "/newroot$G/graft/$n" "/newroot/graft/$n"
+  done
+  U="/newroot/graft/state/etc/$GEN"
+  mkdir -p "$U/upper" "$U/work" /newroot/etc
+  if ! mount -t overlay overlay -o "lowerdir=/newroot$G/etc,upperdir=$U/upper,workdir=$U/work" /newroot/etc; then
+    echo "[graft-initrd] warning: /etc overlay failed; mounting the generation's /etc read-only"
+    ro_bind "/newroot$G/etc" /newroot/etc
+  fi
+  mkdir -p /run/graft
+  echo "$GEN" > /run/graft/booted-generation
+  INIT_BIN="$G/init"
+elif [ -n "$GEN" ]; then
+  echo "[graft-initrd] warning: generation #$GEN not found under /graft/generations"
+fi
+[ -z "$INIT_BIN" ] && INIT_BIN="/init"
 
 mount --move /dev /newroot/dev 2>/dev/null || true
 mount --move /proc /newroot/proc 2>/dev/null || true

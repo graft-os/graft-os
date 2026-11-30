@@ -21,6 +21,14 @@
   - `--bootloader efi-stub`: Direct Linux UEFI Stub boot (`vmlinuz` as `/EFI/BOOT/BOOTX64.EFI` + `startup.nsh`).
 - **Offline system validation**: `graft-os check` (and the first step of `plan`/`build`/`switch`) evaluates every `system { ... }` and reports *all* semantic errors before anything is downloaded — service dependency cycles with the full path (`dns -> net -> dns`), unknown/disabled `after` targets, RFC 1123 hostnames, unknown `init` modes, unsafe `files` paths, invalid `vars` names, duplicate/reserved uids and relative home/shell paths.
 - **Atomic OS Generations**: `graft-os switch`, `graft-os generations`, `graft-os diff`, and `graft-os rollback [--esp /boot]` (also switches the systemd-boot default).
+- **Generation layout on disk**: an installed root holds every deployed generation side by side; the persistent root only has machine state (`/home`, `/var`, `/root`, ...) and mount points.
+  ```text
+  /graft/store/objects/<sha256>-<mode>-<uid>-<gid>   content-addressed files, hardlinked into generations
+  /graft/generations/<N>/root/                      immutable system tree of generation N
+  /graft/state/etc/<N>/{upper,work}                 per-generation /etc overlay upper
+  /graft/current -> generations/<N>                 default boot generation
+  ```
+  The Stage-1 initrd boots `graft.gen=<N>` (else `current`): it bind-mounts the generation's `/usr`, `/bin`, `/sbin`, `/lib`, ... read-only, overlays `/etc`, and starts that generation's graft-init. `deploy` only writes below `/graft` (+ boot entries), so `--root /` upgrades a running system for the next boot; a second generation costs only its changed files. Machine state in `/etc` (machine-id, SSH host keys, changed passwords, Wi-Fi/NetworkManager connections, ...) is carried into the new generation's upper; other local `/etc` edits stay with the generation they were made in. `graft-os rollback --root /` and `graft-os gc --root / [--esp /boot]` (drops old generations and store objects nothing links to) work on the installed system.
 - **Build-time activation**: `depmod`, CA bundles, GSettings/icon/font/MIME caches run in a throwaway `bwrap` overlay whose result is merged into the generation.
 - **Accounts**: the Rootstock's own static accounts (Alpine `alpine-baselayout`) + collision-free declared users, `wheel` for sudo/doas; `password_hash` (enforced) or `initial_password` (hashed at build time with SHA-512 crypt, only applied while no password exists on the target).
 - **Small Stage-1 initrd**: only the requested modules + their `modules.dep`/softdep closure (decompressed for busybox `modprobe`), and busybox with its ELF closure (Alpine's musl loader).
@@ -60,9 +68,11 @@ cargo run -p graft-os -- iso --bootloader efi-stub -o graftos-efistub.iso
 #     then show added/removed/upgraded Rootstock packages vs the current generation
 cargo run -p graft-os -- plan systems/workstation.graft
 
-# 4c. Deploy into a fresh Btrfs subvolume (as root) and make it the boot default
-#     (--replace updates a non-empty root in place; /home, /var and machine state are kept)
-sudo ./target/debug/graft-os deploy --root /mnt/@graft-gen-1 --esp /boot --subvol @graft-gen-1 --set-default
+# 4c. Install the current generation onto an empty filesystem (or upgrade a running GraftOS
+#     with --root /) and make it the boot default; Btrfs `rootflags` come from fstab's `/` options
+sudo ./target/debug/graft-os deploy --root /mnt --esp /boot --set-default
+sudo graft-os rollback --root / --esp /boot          # on the installed system: previous generation
+sudo graft-os gc --root / --esp /boot --keep 3
 
 # 4d. VM smoke test: Alpine disk rootfs through the Stage-1 initrd into graft-init in QEMU
 nix shell nixpkgs#qemu_kvm nixpkgs#e2fsprogs -c tests/vm-test.sh   # builds a static graft-init itself

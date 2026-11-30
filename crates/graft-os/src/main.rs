@@ -5,6 +5,7 @@ mod etc;
 mod fsx;
 mod activate;
 mod kmod;
+mod layout;
 mod rootstock;
 mod generations;
 mod image;
@@ -118,8 +119,12 @@ enum Commands {
     },
     /// Atomically roll back to the previous (or specified) generation
     Rollback {
-        /// Optional generation ID to roll back to
+        /// Optional generation ID to roll back to (default: the one before current)
         id: Option<u64>,
+        /// Roll back an installed system instead of the build store: flips `<root>/graft/current`
+        /// (e.g. `--root /` on a running GraftOS); takes effect at the next boot
+        #[arg(long)]
+        root: Option<PathBuf>,
         /// Also make the rolled-back generation the systemd-boot default on this ESP
         /// (requires that generation to have been deployed there)
         #[arg(long)]
@@ -156,27 +161,24 @@ enum Commands {
         dry_run: bool,
     },
     /// Deploy a built OS generation onto a real disk / Btrfs subvolume and register a systemd-boot entry
+    /// Install a generation onto a GraftOS root filesystem (`<root>/graft/generations/<N>`,
+    /// files deduplicated in `<root>/graft/store`) and add its systemd-boot entry. Only `/graft`,
+    /// missing state dirs and the ESP are written, so `--root /` upgrades a running system
+    /// (effective at the next boot).
     Deploy {
         /// Generation ID to deploy (defaults to current)
         #[arg(long)]
         gen: Option<u64>,
-        /// Target root mountpoint (e.g. /mnt/graft-root)
+        /// Target root mountpoint (an empty filesystem, or an existing GraftOS root such as `/`)
         #[arg(long)]
         root: PathBuf,
-        /// EFI System Partition mountpoint (e.g. /boot)
-        #[arg(long, default_value = "/boot")]
-        esp: PathBuf,
-        /// Optional Btrfs subvolume name (e.g. @graft-gen-1)
+        /// EFI System Partition mountpoint for the boot entry (omit to skip boot entries)
         #[arg(long)]
-        subvol: Option<String>,
-        /// Print the systemd-boot entry and plan without modifying disk or /boot
+        esp: Option<PathBuf>,
+        /// Print the systemd-boot entry and plan without writing anything
         #[arg(long)]
         dry_run: bool,
-        /// Allow deploying into a non-empty root: files not part of this generation are pruned
-        /// (state dirs /home /var /root /srv /mnt /media and other mountpoints are never touched)
-        #[arg(long)]
-        replace: bool,
-        /// Make this generation the default systemd-boot entry (`default` in loader.conf)
+        /// Make this generation the default (`<root>/graft/current` and loader.conf `default`)
         #[arg(long)]
         set_default: bool,
     },
@@ -205,6 +207,13 @@ enum Commands {
         /// Number of recent generations to retain
         #[arg(long, default_value = "3")]
         keep: usize,
+        /// Collect an installed system instead of the build store (also frees store objects no
+        /// remaining generation uses; `current` and the booted generation are always kept)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// With --root: also remove the collected generations' boot entries from this ESP
+        #[arg(long)]
+        esp: Option<PathBuf>,
         /// Preview which generations would be deleted without removing anything
         #[arg(long)]
         dry_run: bool,
@@ -486,7 +495,17 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Rollback { id, esp } => {
+        Commands::Rollback { id, root, esp } => {
+            if let Some(root) = root {
+                let new_id = deploy::select_generation(&root, esp.as_deref(), id)?;
+                println!(
+                    "{}/graft/current -> generation #{} (takes effect at the next boot{})",
+                    root.display(),
+                    new_id,
+                    if esp.is_some() { "; systemd-boot default updated" } else { "" }
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             let gen_store = GenerationStore::open(GenerationStore::default_root())?;
             let new_id = gen_store.rollback(id)?;
             println!("Rolled back current GraftOS generation to #{}.", new_id);
@@ -632,9 +651,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             gen,
             root,
             esp,
-            subvol,
             dry_run,
-            replace,
             set_default,
         } => {
             let gen_store = GenerationStore::open(GenerationStore::default_root())?;
@@ -647,31 +664,53 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     gen_id: target_id,
                     target_root: root,
                     esp_dir: esp,
-                    subvol,
                     dry_run,
-                    replace,
                     set_default,
                 },
             )?;
             println!(
-                "{} GraftOS Generation #{} -> {}",
+                "{} GraftOS Generation #{} -> {}/graft/generations/{}",
                 if res.dry_run { "[DRY-RUN] DEPLOY" } else { "DEPLOYED" },
                 res.gen_id,
-                res.target_root.display()
+                res.target_root.display(),
+                res.gen_id
             );
-            println!("  Boot entry  : {}", res.loader_entry_path.display());
-            println!("  SUID modes  : {} restored", res.restored_special_modes);
-            println!("  Ownership   : {} path(s) chowned", res.chowned);
-            if res.pruned > 0 {
-                println!("  Pruned      : {} stale path(s) from the previous deployment", res.pruned);
+            if res.already_installed {
+                println!("  Generation  : already installed (unchanged)");
+            } else if !res.dry_run {
+                println!(
+                    "  Files       : {} ({} new store object(s), {} shared with other generations)",
+                    res.files, res.objects_new, res.objects_reused
+                );
+            }
+            if !res.seeded_state.is_empty() {
+                println!("  /etc state  : carried over {}", res.seeded_state.join(", "));
+            }
+            if res.homes_created > 0 {
+                println!("  Homes       : {} created", res.homes_created);
+            }
+            if let Some(ref p) = res.loader_entry_path {
+                println!("  Boot entry  : {}", p.display());
             }
             if res.default_set {
-                println!("  Default     : graft-gen-{}.conf is now the boot default", res.gen_id);
+                println!("  Default     : generation #{} (graft/current{})", res.gen_id,
+                    if res.loader_entry_path.is_some() { " + loader.conf" } else { "" });
             }
             println!("--- systemd-boot entry ---\n{}", res.loader_entry_content);
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Gc { keep, dry_run } => {
+        Commands::Gc { keep, root, esp, dry_run } => {
+            if let Some(root) = root {
+                let (removed, freed) = deploy::gc_target(&root, esp.as_deref(), keep, dry_run)?;
+                println!(
+                    "{} {}: removed generation(s) {:?}, freed {} store object(s)",
+                    if dry_run { "[DRY-RUN]" } else { "GC" },
+                    root.display(),
+                    removed,
+                    freed
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             let gen_store = GenerationStore::open(GenerationStore::default_root())?;
             let removed = gen_store.gc(keep, dry_run)?;
             if removed.is_empty() {

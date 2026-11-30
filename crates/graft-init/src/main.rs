@@ -57,7 +57,18 @@ enum Shutdown {
     Poweroff,
 }
 
+/// Whether `target` is already a mount point (e.g. moved over by the Stage-1 initrd, which
+/// keeps `/run/graft/booted-generation`): a second tmpfs would hide it.
+fn is_mounted(target: &str) -> bool {
+    fs::read_to_string("/proc/self/mounts")
+        .map(|m| m.lines().any(|l| l.split_whitespace().nth(1) == Some(target)))
+        .unwrap_or(false)
+}
+
 fn mount_fs(source: &str, target: &str, fstype: &str, flags: libc::c_ulong, data: Option<&str>) {
+    if is_mounted(target) {
+        return;
+    }
     let _ = fs::create_dir_all(target);
     let c_src = CString::new(source).unwrap();
     let c_tgt = CString::new(target).unwrap();

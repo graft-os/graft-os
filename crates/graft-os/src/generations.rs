@@ -35,6 +35,9 @@ pub struct GenerationManifest {
     pub root_device: Option<String>,
     #[serde(default)]
     pub root_fs_type: Option<String>,
+    /// Mount options of `/` (e.g. `subvol=@graft`), passed to the Stage-1 initrd as `rootflags`
+    #[serde(default)]
+    pub root_options: Vec<String>,
     #[serde(default)]
     pub special_modes: BTreeMap<String, u32>,
     /// Non-root ownership recorded from package archives (`path -> (uid, gid)`)
@@ -358,6 +361,7 @@ mod tests {
             kernel_params: Vec::new(),
             root_device: None,
             root_fs_type: None,
+            root_options: Vec::new(),
             special_modes: BTreeMap::new(),
             owners: BTreeMap::new(),
             build_time_activation: false,
