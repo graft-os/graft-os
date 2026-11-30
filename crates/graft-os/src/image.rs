@@ -1307,7 +1307,7 @@ fn write_declarative_etc(
         "NAME=\"GraftOS\"\n\
          ID=graftos\n\
          PRETTY_NAME=\"GraftOS (Rootstock: {})\"\n\
-         VERSION_ID=\"0.4-gen{}\"\n\
+         VERSION_ID=\"0.1-gen{}\"\n\
          HOME_URL=\"https://github.com/graft-os\"\n",
         spec.base.domain, gen_id
     );
