@@ -150,6 +150,8 @@ cargo run -p graft-os -- audit --min-severity high
 # 4. Bootable UEFI ISO (GRUB multi-generation menu, or the kernel's EFI stub)
 cargo run -p graft-os -- iso -o graftos.iso
 cargo run -p graft-os -- iso --bootloader efi-stub -o graftos-efistub.iso
+# 4a. Live ISO for real UEFI hardware (linux-lts, framebuffer console, root login on tty1)
+cargo run -p graft-os -- switch systems/live-hardware.graft && cargo run -p graft-os -- iso -o graftos-hardware.iso
 
 # 5. Install a disk system (a generation with `filesystems`) onto an empty filesystem,
 #    or upgrade a running GraftOS with --root / (takes effect at the next boot)

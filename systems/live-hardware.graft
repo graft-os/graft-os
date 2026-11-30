@@ -1,0 +1,59 @@
+-- GraftOS live system for real (UEFI) hardware, shipped as a release ISO:
+--   graft-os switch systems/live-hardware.graft && graft-os iso -o graftos-hardware.iso
+--
+-- RAM system (no `filesystems`): the whole rootfs, including every `linux-lts` module, is in
+-- the initramfs; mdevd loads the drivers of whatever hardware it finds.
+-- Text console on the UEFI framebuffer: GPU drivers are blacklisted so no GPU firmware is
+-- needed and a missing one cannot blank the screen.
+-- Log in on tty1 as `root` (no password, like other live ISOs).
+
+import alpine from registry.alpine { release = "3.21", arch = "x86_64" }
+import base from "./presets/base.graft"
+
+let default = system {
+  hostname = "graftos-live",
+  timezone = "UTC",
+
+  kernel = alpine.linux-lts,
+  -- Wired NICs that need firmware (Realtek r8169 variants, Broadcom bnx2)
+  firmware = compose alpine.{ linux-firmware-rtl_nic, linux-firmware-bnx2 },
+
+  base = compose alpine.{
+    alpine-baselayout,
+    busybox,
+    busybox-binsh,
+    musl,
+    kmod,
+    mdevd,
+    mdev-conf,
+    tzdata,
+    ca-certificates-bundle,
+    -- disks and hardware inspection
+    e2fsprogs,
+    dosfstools,
+    btrfs-progs,
+    lsblk,
+    sfdisk,
+    pciutils,
+    usbutils,
+    curl,
+  },
+
+  users = {
+    root = {
+      uid = 0,
+      home = "/root",
+      shell = "/bin/sh",
+      password_hash = "",
+    },
+  },
+
+  services = base.core & base.dhcp("eth0"),
+
+  files = {
+    -- after boot, only errors reach the console (no driver chatter over the login prompt)
+    "/etc/sysctl.d/10-graft-live-console.conf" = "kernel.printk = 3 4 1 3\n",
+    "/etc/modprobe.d/graft-live.conf" = "# GraftOS live ISO: stay on the UEFI framebuffer (no GPU firmware needed)\nblacklist amdgpu\nblacklist radeon\nblacklist nouveau\nblacklist i915\nblacklist xe\n",
+    "/etc/motd" = "GraftOS live (Alpine musl + graft-init)\n  graft-ctl status        services\n  lsblk / lspci / lsusb   hardware\n  ip addr                 network (DHCP on eth0)\n  graft-ctl poweroff      shut down\n",
+  },
+} & base.vt_login
