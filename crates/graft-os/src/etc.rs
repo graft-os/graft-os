@@ -379,7 +379,6 @@ mod tests {
         extra_loc.insert("LC_TIME".into(), "ko_KR.UTF-8".into());
         SystemSpec {
             hostname: "graftos".into(),
-            init: "graft-init".into(),
             timezone: Some("Asia/Seoul".into()),
             locale: Some(LocaleSpec {
                 default: "en_US.UTF-8".into(),
@@ -414,8 +413,6 @@ mod tests {
             files: BTreeMap::new(),
             vars: BTreeMap::new(),
             services: BTreeMap::new(),
-            enable_units: vec![],
-            user_units: vec![],
             input_method: None,
         }
     }

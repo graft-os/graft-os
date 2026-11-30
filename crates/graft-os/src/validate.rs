@@ -58,26 +58,6 @@ pub fn validate_system(spec: &SystemSpec) -> Report {
         ));
     }
 
-    // graft-init is the only PID 1; "posix" is the evaluator's default when `init` is unset.
-    if !matches!(spec.init.as_str(), "posix" | "graft-init") {
-        r.err(&["init"], format!(
-            "init = \"{}\" is not supported: GraftOS always boots graft-init (declare `services` instead; drop the `init` key)",
-            spec.init
-        ));
-    }
-    if !spec.enable_units.is_empty() {
-        r.err(&["enable_units"], format!(
-            "enable_units ({}) is not supported: GraftOS has no systemd, declare `services` instead",
-            spec.enable_units.join(", ")
-        ));
-    }
-    if !spec.user_units.is_empty() {
-        r.err(&["user_units"], format!(
-            "user_units ({}) is not supported: GraftOS has no systemd user manager",
-            spec.user_units.join(", ")
-        ));
-    }
-
     if let Err(e) = services::compile_services(&spec.services) {
         // Point at the first service the message names (`'x'` or the start of a cycle).
         let named = spec
@@ -306,7 +286,6 @@ mod tests {
         let s = spec_of(
             r#"let default = system {
                 hostname = "-bad_host",
-                init = "sytemd",
                 base = compose alpine.{ busybox },
                 files = { "etc/relative" = "x", "/etc/../shadow" = "y" },
                 vars = { "MY-VAR" = "1" },
@@ -319,7 +298,6 @@ mod tests {
         let r = validate_system(&s);
         let all = r.errors.iter().map(|e| e.message.clone()).collect::<Vec<_>>().join("\n");
         assert!(all.contains("hostname '-bad_host'"), "{}", all);
-        assert!(all.contains("init = \"sytemd\""), "{}", all);
         assert!(all.contains("files.\"etc/relative\""), "{}", all);
         assert!(all.contains("files.\"/etc/../shadow\""), "{}", all);
         assert!(all.contains("vars.MY-VAR"), "{}", all);
