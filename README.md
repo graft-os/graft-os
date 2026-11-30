@@ -14,7 +14,7 @@
   - `isolate(...)`: Embeds Alpine (`musl`), Arch/CachyOS (`glibc`), or Nix (`cache.nixos.org`) CLI tools under `/graft/apps/<hash>` with minimal `ld-linux` shims — zero `patchelf`, compile-time ABI safety.
   - `sandbox(...)`: Runs cross-domain GUI/GPU/terminal apps (e.g. Arch `firefox`, `ghostty`, Mesa/Vulkan RADV/ANV, NVIDIA host passthrough) in a canonical-FHS `bwrap` namespace via `graft-exec` + opt-in `graft-hostd` PTY host-shell bridge.
 - **Declarative Service Manager (`services = { ... }`)**: Build-time topological dependency sorting (`after = [...]`) with cycle detection, Rust PID 1 supervision (`crates/graft-init`), and in-OS `graft-ctl {status|start|stop|restart|logs}`.
-- **Rust PID 1 (`graft-init`, optional via `--init-bin`)**: signal-driven supervisor with crash-loop backoff (5 instant restarts per 10s, then 1s→60s exponential, give up after 10 rounds), `graft-ctl start/stop/restart` routed through PID 1 so services stay supervised, process-group stop, console job control, and clean `graft-ctl reboot|poweroff|halt` (busybox-compatible signals: `TERM`/`INT` reboot, `USR1` halt, `USR2` poweroff).
+- **Rust PID 1 (`graft-init`, via `--init-bin`; must be static, see `scripts/build-static-init.sh`, and is checked against the rootfs at build time)**: signal-driven supervisor with crash-loop backoff (5 instant restarts per 10s, then 1s→60s exponential, give up after 10 rounds), `graft-ctl start/stop/restart` routed through PID 1 so services stay supervised, process-group stop, console job control, and clean `graft-ctl reboot|poweroff|halt` (busybox-compatible signals: `TERM`/`INT` reboot, `USR1` halt, `USR2` poweroff).
 - **Pure-Rust Bootable UEFI ISO (`graft-os iso`)**: Builds spec-compliant **ISO9660 + El Torito (`0xEF`) + FAT32 ESP (`efiboot.img`)** without `xorriso` or `grub-mkrescue`:
   - `--bootloader grub` *(default)*: Siphons Debian Trixie's monolithic UEFI GRUB (`grub-efi-amd64-bin`) and generates a **multi-generation GRUB boot menu**!
   - `--bootloader efi-stub`: Direct Linux UEFI Stub boot (`vmlinuz` as `/EFI/BOOT/BOOTX64.EFI` + `startup.nsh`).
@@ -22,7 +22,8 @@
 - **Atomic OS Generations**: `graft-os switch`, `graft-os generations`, `graft-os diff`, and `graft-os rollback [--esp /boot]` (also switches the systemd-boot default).
 - **Build-time activation**: `depmod`, CA bundles, GSettings/icon/font/MIME caches run in a throwaway `bwrap` overlay whose result is merged into the generation.
 - **Accounts**: the Rootstock's own static accounts (Alpine `alpine-baselayout`) + collision-free declared users, `wheel` for sudo/doas; `password_hash` (enforced) or `initial_password` (hashed at build time with SHA-512 crypt, only applied while no password exists on the target).
-- **Small Stage-1 initrd**: only the requested modules + their `modules.dep`/softdep closure (decompressed for busybox `modprobe`).
+- **Small Stage-1 initrd**: only the requested modules + their `modules.dep`/softdep closure (decompressed for busybox `modprobe`), and busybox with its ELF closure (Alpine's musl loader).
+- **No install scripts**: Alpine `.pre/.post-install` scripts never run. busybox applets are linked from the list busybox ships (`/etc/busybox-paths.d`), and graft's build-sandbox mount points are pruned from the OS rootfs.
 - **Reproducible rebuilds**: `graft-os switch --lock ~/.graft-os/generations/<N>/graft.lock` replays exactly that generation's packages; `graft-os plan` resolves everything without downloading and diffs the planned Rootstock closure against the current generation (`+`/`-`/`~ old -> new`).
 
 ---
@@ -63,7 +64,7 @@ cargo run -p graft-os -- plan systems/workstation.graft
 sudo ./target/debug/graft-os deploy --root /mnt/@graft-gen-1 --esp /boot --subvol @graft-gen-1 --set-default
 
 # 4d. VM smoke test: Alpine disk rootfs through the Stage-1 initrd into graft-init in QEMU
-nix shell nixpkgs#qemu_kvm nixpkgs#e2fsprogs -c tests/vm-test.sh
+nix shell nixpkgs#qemu_kvm nixpkgs#e2fsprogs -c tests/vm-test.sh   # builds a static graft-init itself
 
 # 4e. PID 1 smoke test without a VM (graft-init under bwrap: services, backoff, stop, poweroff)
 tests/init-smoke.sh

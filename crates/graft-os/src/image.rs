@@ -7,6 +7,7 @@ use crate::generations::{
 };
 use crate::services;
 use crate::etc;
+use crate::rootstock;
 use graft::builder;
 use graft::lang::eval::{EnvSpec, PkgRef, SystemSpec};
 use graft::registry::{self, solver, PackageMeta, RegistryIndex};
@@ -132,6 +133,10 @@ pub fn build_system_generation(
     }
 
     ensure_bootable_fhs_layout(&stage_rootfs)?;
+    let applets = rootstock::install_busybox_applets(&stage_rootfs)?;
+    if applets > 0 {
+        eprintln!("    linked {} busybox applet(s)", applets);
+    }
 
     // 2. Siphon Kernel package (`vmlinuz` + `/lib/modules/<kver>`)
     let mut kernel_pkg_name = None;
@@ -413,7 +418,7 @@ pub fn build_system_generation(
         &stage_rootfs,
         spec,
         gen_id,
-        kernel_ver.as_deref(),
+        kernel_release_dir.as_deref().or(kernel_ver.as_deref()),
         &app_records,
         &service_names,
     )?;
@@ -453,6 +458,8 @@ pub fn build_system_generation(
             }
         }
     }
+
+    rootstock::prune_build_mountpoints(&stage_rootfs);
 
     // 6. Pack initramfs (full RAM rootfs OR Stage-1 switch_root boot initrd)
     let tmp_initramfs = tmp_dir.join("initramfs.cpio.gz");
@@ -606,22 +613,22 @@ fn build_stage1_initrd(
         fs::create_dir_all(stage.join(d)).map_err(|e| format!("mkdir stage1 {}: {}", d, e))?;
     }
 
-    // Embed busybox (prefer static busybox so Stage-1 initrd has zero dynamic library risk)
-    for cand in ["bin/busybox", "usr/bin/busybox"] {
-        let src = full_rootfs.join(cand);
-        if src.exists() {
-            fs::copy(&src, stage.join("bin/busybox"))
-                .map_err(|e| format!("copy busybox into stage1: {}", e))?;
-            let _ = fs::set_permissions(stage.join("bin/busybox"), fs::Permissions::from_mode(0o755));
-            for applet in [
-                "sh", "mount", "umount", "switch_root", "modprobe", "insmod", "sleep", "blkid",
-                "findfs", "mkdir", "cat", "grep", "sed", "ls", "mdev", "echo", "poweroff", "reboot",
-                "losetup", "cp", "free", "awk", "head", "test", "[",
-            ] {
-                let _ = symlink("/bin/busybox", stage.join("bin").join(applet));
-            }
-            break;
-        }
+    // Embed busybox (a static one if the rootfs has it, else busybox + its ELF closure, e.g.
+    // Alpine's musl loader)
+    let busybox = ["bin/busybox.static", "bin/busybox", "usr/bin/busybox"]
+        .into_iter()
+        .find(|c| full_rootfs.join(c).symlink_metadata().is_ok_and(|m| m.is_file()))
+        .ok_or_else(|| "Stage-1 initrd needs busybox: add `busybox` to the system `base`".to_string())?;
+    fs::copy(full_rootfs.join(busybox), stage.join("bin/busybox"))
+        .map_err(|e| format!("copy busybox into stage1: {}", e))?;
+    let _ = fs::set_permissions(stage.join("bin/busybox"), fs::Permissions::from_mode(0o755));
+    rootstock::copy_elf_closure(full_rootfs, busybox, &stage)?;
+    for applet in [
+        "sh", "mount", "umount", "switch_root", "modprobe", "insmod", "sleep", "blkid", "findfs",
+        "mkdir", "cat", "grep", "sed", "ls", "mdev", "echo", "poweroff", "reboot", "losetup",
+        "cp", "free", "awk", "head", "test", "[",
+    ] {
+        let _ = symlink("/bin/busybox", stage.join("bin").join(applet));
     }
 
     // Copy only the requested storage/fs modules (+ dependency closure, decompressed) into the
@@ -652,12 +659,6 @@ fn build_stage1_initrd(
             copy_rootfs_into_staging(&mod_src, &mod_dst)?;
         }
     }
-    if !stage.join("bin/busybox").exists() {
-        return Err(
-            "Stage-1 initrd needs busybox: add `busybox-static` to the system `base`".to_string(),
-        );
-    }
-
     let initrd_mods = load_order.join(" ");
     let init_script = format!(
         r#"#!/bin/sh
@@ -1124,7 +1125,6 @@ fn ensure_bootable_fhs_layout(rootfs: &Path) -> Result<(), String> {
         "usr/local/share/applications",
         "usr/share/wayland-sessions",
         "lib",
-        "lib64",
         "usr/lib",
         "graft/apps",
     ] {
@@ -1140,6 +1140,7 @@ fn ensure_bootable_fhs_layout(rootfs: &Path) -> Result<(), String> {
             "usr/lib64/ld-linux-x86-64.so.2",
         ] {
             if rootfs.join(cand).symlink_metadata().is_ok() {
+                let _ = fs::create_dir_all(rootfs.join("lib64"));
                 let _ = symlink(format!("/{}", cand), &ld_dst);
                 break;
             }
@@ -1167,28 +1168,6 @@ fn ensure_bootable_fhs_layout(rootfs: &Path) -> Result<(), String> {
             if rootfs.join(cand.0).symlink_metadata().is_ok() {
                 let _ = symlink(cand.1, &bin_sh);
                 break;
-            }
-        }
-    }
-
-    let busybox_target = if rootfs.join("bin/busybox").symlink_metadata().is_ok() {
-        Some("/bin/busybox")
-    } else if rootfs.join("usr/bin/busybox").symlink_metadata().is_ok() {
-        Some("/usr/bin/busybox")
-    } else {
-        None
-    };
-
-    if let Some(bb) = busybox_target {
-        for applet in [
-            "mount", "umount", "hostname", "uname", "ps", "ip", "ifconfig", "ping", "vi",
-            "poweroff", "reboot", "halt", "dmesg", "clear", "top", "free", "df", "less",
-            "grep", "sed", "find", "xargs", "tar", "gzip",
-        ] {
-            let p_bin = rootfs.join("bin").join(applet);
-            let p_usr = rootfs.join("usr/bin").join(applet);
-            if p_bin.symlink_metadata().is_err() && p_usr.symlink_metadata().is_err() {
-                let _ = symlink(bb, &p_bin);
             }
         }
     }
@@ -1342,6 +1321,16 @@ fn install_init(
         fs::copy(bin, &init_path)
             .map_err(|e| format!("copy custom init binary {}: {}", bin.display(), e))?;
         let _ = fs::set_permissions(&init_path, fs::Permissions::from_mode(0o755));
+        // PID 1 runs on the Rootstock's libc, not the host's: a host-linked graft-init would
+        // panic the kernel at boot.
+        rootstock::elf_closure(rootfs, "init").map_err(|e| {
+            format!(
+                "init binary {} cannot run inside the rootfs ({}).\n\
+                 Build a static graft-init with `scripts/build-static-init.sh` and pass its path to `--init-bin`.",
+                bin.display(),
+                e
+            )
+        })?;
         return Ok(());
     }
 

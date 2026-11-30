@@ -13,8 +13,9 @@ export GRAFT_OS_STATE="$WORK/state"
 QEMU="${QEMU:-qemu-system-x86_64}"
 MKE2FS="${MKE2FS:-mke2fs}"
 
-cargo build -q -p graft-os -p graft-init
-./target/debug/graft-os switch systems/vm-test.graft --init-bin target/debug/graft-init
+cargo build -q -p graft-os
+INIT_BIN="$(scripts/build-static-init.sh)"
+./target/debug/graft-os switch systems/vm-test.graft --init-bin "$INIT_BIN"
 GEN="$GRAFT_OS_STATE/current"
 
 echo "==> Creating ext4 disk image from $GEN/rootfs"

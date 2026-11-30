@@ -5,6 +5,7 @@ mod etc;
 mod fsx;
 mod activate;
 mod kmod;
+mod rootstock;
 mod generations;
 mod image;
 mod iso;

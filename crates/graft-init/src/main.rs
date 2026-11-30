@@ -482,7 +482,7 @@ fn main() {
     // 3. Print GraftOS banner
     println!();
     println!("============================================================");
-    println!("  GraftOS — Declarative Immutable Linux (Debian Trixie)");
+    println!("  GraftOS — Declarative Immutable Linux");
     println!("  PID 1: graft-init (Rust) | Host: {}", hostname);
     println!("============================================================");
     if let Ok(gen_info) = fs::read_to_string("/etc/graft/generation.txt") {
